@@ -69,7 +69,7 @@ Data :: struct {
 	results:        jobs.Queue(Result, RESULT_QUEUE),
 	threads:        [WORKERS]sys.Thread,
 	thread_count:   int, // of threads, those started
-	worker_temps:   [WORKERS]Worker_Temp,
+	worker_temps:   [WORKERS]vmem.Arena,
 	worker_count:   int, // workers started, which picks each one's worker_temps (atomic)
 	running:        bool,
 	login:          Login,
@@ -529,8 +529,6 @@ data_update :: proc(s: ^State, now: f64) {
 		}
 		handle_result(s, &res, now)
 		result_free(&res)
-		s.heap_dirty = true
-		s.heap_trim_at = now + 0.8
 		ui.data_changed()
 	}
 	if queued, _ := jobs.pending(&d.results); queued > 0 {

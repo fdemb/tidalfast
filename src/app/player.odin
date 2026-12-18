@@ -39,7 +39,7 @@ import "../cover"
 import "../platform"
 import "../tidal"
 
-ARTWORK_SIZE :: 320
+ARTWORK_SIZE :: 640
 FAKE_TONE_SECONDS :: 30
 
 Queue_Item :: struct {
@@ -388,8 +388,6 @@ playback_stop :: proc(s: ^State) {
 		pb.set_now_playing(&none)
 	}
 	s.library.playing = -1
-	s.heap_dirty = true
-	s.heap_trim_at = 0
 }
 
 // start_item makes queue item i the current track, from sample at, and

@@ -43,7 +43,6 @@ static bool g_app_started; // app_init has run, so frames can be drawn
 static Memory g_memory;
 static Shell g_shell;
 static bool g_animating;
-static int g_anim_ticks; // consecutive display link ticks while animating
 static bool g_in_frame; // inside app_frame
 static bool g_parked; // the window can't be seen and its drawables are a pixel, see update_parking
 static bool g_never_park; // TIDALFAST_CAPTURE is set
@@ -52,9 +51,6 @@ static double g_tick_interval = 1.0 / 60;
 static CFRunLoopTimerRef g_tick_fallback;
 static CFRunLoopTimerRef g_wake_timer; // fires when a frame asked for wake_after
 static bool g_wake_armed; // g_wake_timer is set to fire, see draw_frame
-static CFRunLoopTimerRef g_trim_timer; // trims CAMetalLayer's 3rd drawable once animation settles
-static bool g_trim_armed;
-static bool g_had_third_drawable; // maximumDrawableCount was raised to 3 since the last trim
 static CFRunLoopTimerRef g_test_timer; // the next test step
 static CFRunLoopRef g_main_run_loop;
 
@@ -162,26 +158,6 @@ static void draw_frame(void) {
 static void wake_timer_fired(CFRunLoopTimerRef timer, void *info) {
   g_wake_armed = false;
   request_redraw();
-}
-
-static void trim_timer_fired(CFRunLoopTimerRef timer, void *info) {
-  g_trim_armed = false;
-  if (g_had_third_drawable && !g_animating && !g_parked && g_layer.maximumDrawableCount == 2) {
-    // CAMetalLayer keeps a third IOSurface (~12 MB) in its pool after
-    // maximumDrawableCount drops from 3 to 2 until drawableSize changes.
-    // Nudging and restoring it before redrawing drops the pool back to 2
-    // without altering what's on screen until the new frame presents.
-    CGSize size = g_layer.drawableSize;
-    if (size.width > 1 && size.height > 1) {
-      [CATransaction begin];
-      [CATransaction setDisableActions:YES];
-      g_layer.drawableSize = CGSizeMake(size.width - 1, size.height);
-      g_layer.drawableSize = size;
-      [CATransaction commit];
-      g_had_third_drawable = false;
-      request_redraw();
-    }
-  }
 }
 
 // When the next display link frame is due, the deadline by which it should
@@ -879,7 +855,6 @@ static Event key_event(NSEvent *e, uint32_t kind) {
   g_last_tick = CACurrentMediaTime();
   double interval = link.targetTimestamp - link.timestamp;
   if (interval > 0) g_tick_interval = interval;
-  g_anim_ticks++;
   draw_frame();
 }
 
@@ -913,7 +888,6 @@ static void update_parking(bool shown) {
 static void update_display_link(void) {
   bool visible = (g_window.occlusionState & NSWindowOcclusionStateVisible) != 0;
   bool paused = !(g_animating && visible);
-  if (paused) g_anim_ticks = 0;
   // Count unpausing as a tick, so redraws start waiting for the link right
   // away and fall back to drawing directly if its first tick never comes.
   if (g_display_link.paused && !paused) g_last_tick = CACurrentMediaTime();
@@ -922,23 +896,13 @@ static void update_display_link(void) {
   // points on a 2x display. Frames drawn on demand need only two, one on
   // screen and one being drawn. Frames on every tick need three: with two,
   // a run could lock into waiting most of a refresh in nextDrawable on
-  // every frame. Wait until the display link has actually ticked twice
-  // before raising the cap so a single-frame redraw never allocates a third
-  // drawable. When animation stops, wait briefly for WindowServer to return
-  // the in-flight drawable before redrawing so CAMetalLayer actually frees
-  // the third IOSurface.
-  NSUInteger drawables = (!paused && g_anim_ticks >= 2) ? 3 : 2;
+  // every frame.
+  NSUInteger drawables = paused ? 2 : 3;
   if (g_layer.maximumDrawableCount != drawables) {
     g_layer.maximumDrawableCount = drawables;
-    if (drawables == 3) g_had_third_drawable = true;
-  }
-  bool want_trim = g_had_third_drawable && !g_animating && !g_parked && drawables == 2;
-  if (g_trim_timer && want_trim && !g_trim_armed) {
-    CFRunLoopTimerSetNextFireDate(g_trim_timer, CFAbsoluteTimeGetCurrent() + 0.5);
-    g_trim_armed = true;
-  } else if (g_trim_timer && !want_trim && g_trim_armed) {
-    CFRunLoopTimerSetNextFireDate(g_trim_timer, CFAbsoluteTimeGetCurrent() + 1e9);
-    g_trim_armed = false;
+    // The layer lets go of the third drawable in the next nextDrawable, and
+    // an idle window may not draw again for a long time.
+    if (paused) request_redraw();
   }
 }
 
@@ -1219,8 +1183,6 @@ static void setup_blur_reference(void) {
 
   g_wake_timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 1e9, 1e9, 0, 0, wake_timer_fired, NULL);
   CFRunLoopAddTimer(g_main_run_loop, g_wake_timer, kCFRunLoopCommonModes);
-  g_trim_timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 1e9, 1e9, 0, 0, trim_timer_fired, NULL);
-  CFRunLoopAddTimer(g_main_run_loop, g_trim_timer, kCFRunLoopCommonModes);
   g_test_timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 1e9, 1e9, 0, 0, test_timer_fired, NULL);
   CFRunLoopAddTimer(g_main_run_loop, g_test_timer, kCFRunLoopCommonModes);
   [(Metal_View *)g_view update_drawable_size];

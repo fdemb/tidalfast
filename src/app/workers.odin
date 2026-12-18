@@ -369,8 +369,6 @@ worker_main :: proc "c" (arg: rawptr) -> rawptr {
 	context = runtime.default_context()
 	context.logger = app_logger()
 	d := (^Data)(arg)
-	temp_arena: vmem.Arena
-	temp_on := false
 	temp := &d.worker_temps[sync.atomic_add(&d.worker_count, 1) % WORKERS]
 	for {
 		job: Job
@@ -381,9 +379,9 @@ worker_main :: proc "c" (arg: rawptr) -> rawptr {
 		// tokens. Other jobs still run. A worker that may wait destroys its
 		// scratch arena first, giving every page back to the system.
 		gate, can_run := gate_remaining(d)
-		if temp_on {
+		if temp.curr_block != nil {
 			if queued, _ := jobs.pending(&d.queue); queued == 0 || gate > 0 {
-				worker_temp_clear(temp, &temp_arena, &temp_on)
+				vmem.arena_destroy(temp)
 			}
 		}
 		if gate > 0 {
@@ -408,15 +406,7 @@ worker_main :: proc "c" (arg: rawptr) -> rawptr {
 				continue
 			}
 		}
-		if !temp_on && vmem.arena_init_growing(&temp_arena, 256 << 10) == nil {
-			temp_on = true
-			sync.mutex_lock(&temp.mutex)
-			temp.arena = &temp_arena
-			sync.mutex_unlock(&temp.mutex)
-		}
-		if temp_on {
-			context.temp_allocator = vmem.arena_allocator(&temp_arena)
-		}
+		context.temp_allocator = sys.scratch_allocator(temp, 256 << 10)
 		res := run_job(d, job)
 		free_all(context.temp_allocator)
 		if retry_later(d, res) {
@@ -443,9 +433,7 @@ worker_main :: proc "c" (arg: rawptr) -> rawptr {
 		jobs.done(&d.queue)
 		d.wake()
 	}
-	if temp_on {
-		worker_temp_clear(temp, &temp_arena, &temp_on)
-	}
+	vmem.arena_destroy(temp)
 	return nil
 }
 
@@ -501,22 +489,6 @@ temp_tail :: proc(base: uintptr, capacity, keep, page: uint) -> (start: rawptr, 
 		return nil, 0
 	}
 	return rawptr(from), uint(to - from)
-}
-
-// Worker_Temp is a worker's scratch arena, for the memory breakdown to
-// count its pages. arena is nil while the worker is idle.
-Worker_Temp :: struct {
-	mutex: sync.Mutex,
-	arena: ^vmem.Arena,
-}
-
-@(private = "file")
-worker_temp_clear :: proc(t: ^Worker_Temp, a: ^vmem.Arena, on: ^bool) {
-	sync.mutex_lock(&t.mutex)
-	t.arena = nil
-	sync.mutex_unlock(&t.mutex)
-	vmem.arena_destroy(a)
-	on^ = false
 }
 
 // retry_later says whether a job should go back in the queue instead of

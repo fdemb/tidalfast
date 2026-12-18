@@ -56,7 +56,7 @@ import drflac "../../third_party/dr_flac"
 
 import "../sys"
 
-RING_FRAMES :: 1 << 16 // about 1.5 s at 44.1 kHz
+RING_FRAMES :: 1 << 17 // about 3 s at 44.1 kHz
 CHUNK :: 4096 // frames decoded per step
 CAPTURE_FRAMES :: 1 << 19 // about 12 s at 44.1 kHz
 TICK :: 250 * time.Millisecond // how often a playing player wakes the UI
@@ -402,7 +402,7 @@ destroy :: proc(p: ^Player) {
 	for &sl in p.slots {
 		slot_close(&sl)
 		stream_destroy(&sl.stream)
-		track_arena_clear(&sl.track)
+		vmem.arena_destroy(&sl.track)
 	}
 	if p.pcm_raw != nil {
 		vmem.release(raw_data(p.pcm_raw), uint(len(p.pcm_raw)))
@@ -662,19 +662,13 @@ decode_main :: proc "c" (arg: rawptr) -> rawptr {
 	p := (^Player)(arg)
 	context.logger = p.logger
 	temp: vmem.Arena
-	temp_on := false
 	// The default output is watched from this thread, which is also the one
 	// that opens the device.
 	if !p.null_output {
 		watch_default_output(p.watch)
 	}
 	for {
-		if !temp_on && vmem.arena_init_growing(&temp, 128 << 10) == nil {
-			temp_on = true
-		}
-		if temp_on {
-			context.temp_allocator = vmem.arena_allocator(&temp)
-		}
+		context.temp_allocator = sys.scratch_allocator(&temp, 128 << 10)
 		if run_commands(p, .All) == .Quit {
 			break
 		}
@@ -703,10 +697,7 @@ decode_main :: proc "c" (arg: rawptr) -> rawptr {
 			if !p.pcm_released && ring_buffered(&p.pcm) == 0 && pages_release(p.pcm_raw) {
 				p.pcm_released = true
 			}
-			if temp_on {
-				vmem.arena_destroy(&temp)
-				temp_on = false
-			}
+			vmem.arena_destroy(&temp)
 			wake_wait(&p.watch.wake)
 		}
 	}
@@ -716,9 +707,7 @@ decode_main :: proc "c" (arg: rawptr) -> rawptr {
 		unwatch_default_output(p.watch)
 	}
 	capture_close(p)
-	if temp_on {
-		vmem.arena_destroy(&temp)
-	}
+	vmem.arena_destroy(&temp)
 	return nil
 }
 
@@ -845,23 +834,6 @@ do_play :: proc(p: ^Player, src: Source, at: i64, paused: bool) {
 	p.wake_ui()
 }
 
-// track_arena_clear frees a slot's track arena blocks while holding its mutex
-// so memory breakdowns reading it concurrently never see unmapped blocks.
-@(private = "file")
-track_arena_clear :: proc(a: ^vmem.Arena) {
-	sync.mutex_lock(&a.mutex)
-	blocks := a.curr_block
-	a.curr_block = nil
-	a.total_used = 0
-	a.total_reserved = 0
-	a.temp_count = 0
-	sync.mutex_unlock(&a.mutex)
-	if blocks != nil {
-		tmp := vmem.Arena{kind = .Growing, curr_block = blocks}
-		vmem.arena_destroy(&tmp)
-	}
-}
-
 // slot_assign gives sl a new source, or none, and starts its download.
 @(private = "file")
 slot_assign :: proc(sl: ^Slot, src: Source) {
@@ -869,10 +841,10 @@ slot_assign :: proc(sl: ^Slot, src: Source) {
 	// The stream lets go of the old track's URLs before they go.
 	stream_clear(&sl.stream)
 	if src.kind == .None {
-		track_arena_clear(&sl.track)
+		vmem.arena_destroy(&sl.track)
 	} else if sl.track.curr_block == nil {
-		terr := vmem.arena_init_growing(&sl.track, 64 << 10)
-		assert(terr == nil, "audio: no memory for a track")
+		ok := sys.arena_start(&sl.track, 64 << 10)
+		assert(ok, "audio: no memory for a track")
 	} else {
 		vmem.arena_free_all(&sl.track)
 	}

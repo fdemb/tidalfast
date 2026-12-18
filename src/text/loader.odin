@@ -141,15 +141,11 @@ loader_main :: proc "c" (arg: rawptr) -> rawptr {
 	// A small growing arena in place of the 4 MB default temp allocator,
 	// destroyed whenever the queue drains so idle sessions keep no scratch.
 	temp: vmem.Arena
-	temp_on := false
 	l := (^Loader)(arg)
 	for {
 		sync.mutex_lock(&l.mutex)
 		if !l.stop && (l.request_count == 0 || l.result_count == LOAD_RESULTS) {
-			if temp_on {
-				vmem.arena_destroy(&temp)
-				temp_on = false
-			}
+			vmem.arena_destroy(&temp)
 			for !l.stop && (l.request_count == 0 || l.result_count == LOAD_RESULTS) {
 				sync.cond_wait(&l.cond, &l.mutex)
 			}
@@ -164,12 +160,7 @@ loader_main :: proc "c" (arg: rawptr) -> rawptr {
 		l.busy = true
 		sync.mutex_unlock(&l.mutex)
 
-		if !temp_on && vmem.arena_init_growing(&temp, 64 << 10) == nil {
-			temp_on = true
-		}
-		if temp_on {
-			context.temp_allocator = vmem.arena_allocator(&temp)
-		}
+		context.temp_allocator = sys.scratch_allocator(&temp)
 		result := load(l, req)
 		free_all(context.temp_allocator)
 
@@ -182,9 +173,7 @@ loader_main :: proc "c" (arg: rawptr) -> rawptr {
 			l.wake()
 		}
 	}
-	if temp_on {
-		vmem.arena_destroy(&temp)
-	}
+	vmem.arena_destroy(&temp)
 	return nil
 }
 

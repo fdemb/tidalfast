@@ -309,7 +309,6 @@ fetch_main :: proc "c" (arg: rawptr) -> rawptr {
 	st := (^Stream)(arg)
 	context.logger = st.logger
 	temp: vmem.Arena
-	temp_on := false
 	h: ^curl.CURL
 	failures := 0
 	last_gen: u64
@@ -322,10 +321,7 @@ fetch_main :: proc "c" (arg: rawptr) -> rawptr {
 			continue
 		}
 		if !st.stop && (!st.active || st.failed || (st.length >= 0 && st.win_end >= st.length) || (st.dash && st.seg_next >= len(st.seg_urls)) || window_full(st)) {
-			if temp_on {
-				vmem.arena_destroy(&temp)
-				temp_on = false
-			}
+			vmem.arena_destroy(&temp)
 			for !st.stop && (!st.active || st.failed || (st.length >= 0 && st.win_end >= st.length) || (st.dash && st.seg_next >= len(st.seg_urls)) || window_full(st)) {
 				if !st.active && h != nil {
 					break
@@ -343,12 +339,7 @@ fetch_main :: proc "c" (arg: rawptr) -> rawptr {
 			sync.unlock(&st.mutex)
 			break
 		}
-		if !temp_on && vmem.arena_init_growing(&temp, 64 << 10) == nil {
-			temp_on = true
-		}
-		if temp_on {
-			context.temp_allocator = vmem.arena_allocator(&temp)
-		}
+		context.temp_allocator = sys.scratch_allocator(&temp)
 		gen := st.gen
 		if gen != last_gen {
 			failures = 0
@@ -433,9 +424,7 @@ fetch_main :: proc "c" (arg: rawptr) -> rawptr {
 	if h != nil {
 		curl.easy_cleanup(h)
 	}
-	if temp_on {
-		vmem.arena_destroy(&temp)
-	}
+	vmem.arena_destroy(&temp)
 	return nil
 }
 

@@ -13,6 +13,8 @@ import "../src/tidal"
 @(private = "file")
 Seen_Now_Playing :: struct {
 	calls:    int,
+	art_key:  u64,
+	has_art:  bool,
 	title:    [64]u8,
 	duration: f64,
 	elapsed:  f64,
@@ -25,6 +27,8 @@ seen: Seen_Now_Playing
 @(private = "file")
 record_now_playing :: proc "c" (np: ^platform.Now_Playing) {
 	seen.calls += 1
+	seen.art_key = np.artwork_key
+	seen.has_art = np.artwork != nil
 	seen.title = {}
 	if np.title != nil {
 		t := string(np.title)
@@ -84,6 +88,8 @@ media_commands :: proc(t: ^testing.T) {
 	media(s, .Next)
 	testing.expect_value(t, pb.index, 1)
 	testing.expect_value(t, seen_title(), "Two")
+	testing.expect(t, seen.has_art && seen.art_key == pb.cur.serial)
+	testing.expect(t, pb.art.sent && pb.art.pixels == nil)
 	// Early in a track, previous goes back one.
 	media(s, .Previous)
 	testing.expect_value(t, pb.index, 0)
@@ -93,6 +99,7 @@ media_commands :: proc(t: ^testing.T) {
 	testing.expect_value(t, app.playback_position(s), 12.0)
 	testing.expect(t, pb.seek_id != 0)
 	testing.expect_value(t, seen.elapsed, 12.0)
+	testing.expect(t, !seen.has_art && seen.art_key == pb.cur.serial, "seek preserves artwork without resending pixels")
 
 	media(s, .Pause)
 	testing.expect(t, !app.playback_playing(s))
@@ -125,6 +132,14 @@ media_commands :: proc(t: ^testing.T) {
 	testing.expect_value(t, seen_title(), "Three")
 	media(s, .None)
 	testing.expect_value(t, pb.index, 2)
+
+	app.playback_stop(s)
+	testing.expect(t, !seen.has_art && seen.art_key == 0)
+	media(s, .Play)
+	testing.expect(t, seen.has_art && seen.art_key == pb.cur.serial)
+	testing.expect(t, wait_until(s, proc(s: ^app.State) -> bool {
+		return s.playback.status.serial == s.playback.cur.serial && app.playback_position(s) > 0
+	}))
 }
 
 // wait_until runs frames until done says so, for up to 3 s.

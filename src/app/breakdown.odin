@@ -210,11 +210,7 @@ breakdown_collect :: proc(s: ^State, b: ^Breakdown) {
 	breakdown_add(b, .Api, HEAP_POOL, "liked and followed ids", ids)
 	scratch := 0
 	for &t in d.worker_temps {
-		sync.mutex_lock(&t.mutex)
-		if t.arena != nil {
-			scratch += arena_counted(t.arena)
-		}
-		sync.mutex_unlock(&t.mutex)
+		scratch += arena_counted(&t)
 	}
 	breakdown_add(b, .Api, .Anon, "worker scratch", scratch)
 	breakdown_add(b, .Api, .Anon, "data state", data - covers + span[.Data])

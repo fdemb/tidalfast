@@ -839,24 +839,17 @@ disk_main :: proc "c" (arg: rawptr) -> rawptr {
 	context.logger = app_logger()
 	d := (^Data)(arg)
 	temp: vmem.Arena
-	temp_on := false
 	for {
-		if temp_on {
+		if temp.curr_block != nil {
 			if queued, _ := jobs.pending(&d.lists.queue); queued == 0 {
 				vmem.arena_destroy(&temp)
-				temp_on = false
 			}
 		}
 		job, ticket, ok := jobs.pop_wait(&d.lists.queue)
 		if !ok {
 			break
 		}
-		if !temp_on && vmem.arena_init_growing(&temp, 64 << 10) == nil {
-			temp_on = true
-		}
-		if temp_on {
-			context.temp_allocator = vmem.arena_allocator(&temp)
-		}
+		context.temp_allocator = sys.scratch_allocator(&temp)
 		res, reply := disk_run(d, job)
 		free_all(context.temp_allocator)
 		if reply {
@@ -870,9 +863,7 @@ disk_main :: proc "c" (arg: rawptr) -> rawptr {
 		}
 		jobs.done(&d.lists.queue)
 	}
-	if temp_on {
-		vmem.arena_destroy(&temp)
-	}
+	vmem.arena_destroy(&temp)
 	return nil
 }
 

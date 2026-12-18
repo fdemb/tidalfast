@@ -336,7 +336,7 @@ Shaper :: struct {
 	r:       render.Renderer,
 }
 
-// shaper_init loads the real fonts and starts the loader. No GPU needed:
+// shaper_init loads the primary fonts. No GPU needed:
 // nothing is drawn.
 @(private)
 shaper_init :: proc(s: ^Shaper) -> mem.Allocator {
@@ -379,6 +379,17 @@ cluster_glyphs :: proc(run: ^text.Run, cp: u32) -> (n: int) {
 		}
 	}
 	return
+}
+
+@(test)
+fallback_loader_starts_on_demand :: proc(t: ^testing.T) {
+	s: Shaper
+	context.allocator = shaper_init(&s)
+	defer shaper_destroy(&s)
+	text.shape(s.state, .Regular, 13, "One")
+	testing.expect(t, !s.state.loader.running)
+	run := shape_loaded(&s, .Regular, 13, "晴天")
+	testing.expect(t, s.state.loader.running && !run.pending)
 }
 
 @(test)

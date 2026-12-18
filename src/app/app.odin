@@ -17,7 +17,6 @@ import "../platform"
 import "../render"
 import "../sys"
 import "../text"
-import "../tidal"
 import "../ui"
 
 CLEAR_COLOR :: render.Color{0.063, 0.063, 0.063, 1}
@@ -30,9 +29,6 @@ State :: struct {
 	frame_arena:          mem.Arena, // reset at the start and end of every frame
 	frame_reclaimed_from: int, // [from, to) in frame_arena.data is given back to the OS
 	frame_reclaimed_to:   int,
-	heap_dirty:           bool, // trim malloc magazines and idle curl handles once idle
-	heap_trim_at:         f64,
-	heap_faces_seen:      int,
 	renderer:     render.Renderer,
 	gpu_resets:   u32, // the renderer's device_resets the textures were made for
 	text:         text.State,
@@ -335,7 +331,6 @@ start :: proc(s: ^State, shell: ^platform.Shell) {
 		s.bench.ui = true
 	}
 	dev_start(s)
-	s.heap_dirty = true
 	log.info("app: started")
 	measure_mark(s, .Init)
 }
@@ -426,29 +421,7 @@ update_and_draw :: proc(s: ^State, input: ^platform.Frame_Input, shell: ^platfor
 		}
 		s.last_stats = r.stats
 	}
-	if s.text.face_count != s.heap_faces_seen {
-		s.heap_faces_seen = s.text.face_count
-		s.heap_dirty = true
-		s.heap_trim_at = input.time + 0.8
-	}
-	want_anim := animating || acted || s.dev.sliding || s.text.needs_redraw
-	wake := ui.wake_after(&s.ui)
-	if s.heap_dirty && !want_anim {
-		if s.heap_trim_at == 0 {
-			s.heap_trim_at = input.time + 0.8
-		}
-		if input.time >= s.heap_trim_at {
-			tidal.session_trim_http(s.data.session)
-			heap_trim()
-			s.heap_dirty = false
-		} else {
-			left := f32(s.heap_trim_at - input.time)
-			if wake <= 0 || left < wake {
-				wake = left
-			}
-		}
-	}
-	return frame_result(r, want_anim, wake)
+	return frame_result(r, animating || acted || s.dev.sliding || s.text.needs_redraw, ui.wake_after(&s.ui))
 }
 
 // frame_result is what the shell is told after a frame. While the renderer
