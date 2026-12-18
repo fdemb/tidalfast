@@ -394,7 +394,7 @@ static void remove_art(void) {
 static void write_art(const Now_Playing *np, uint64_t key) {
   remove_art();
   g_np.art_key = key;
-  if (!key || !np->artwork_width || !np->artwork_height) return;
+  if (!key || !np->artwork || !np->artwork_width || !np->artwork_height) return;
   const char *dir = getenv("XDG_RUNTIME_DIR");
   if (!dir || !*dir) dir = "/tmp";
   size_t size;
@@ -439,7 +439,7 @@ void mpris_set(const Now_Playing *np) {
   double predicted = position_now();
   bool status_changed = !was || g_np.state != np->state;
   bool seekable_changed = !was || (g_np.duration > 0) != (np->duration > 0);
-  uint64_t art_key = np->artwork ? np->artwork_key : 0;
+  uint64_t art_key = np->artwork_key;
   bool art_changed = art_key != g_np.art_key;
   bool meta_changed = !same_track || g_np.duration != np->duration || art_changed;
 

@@ -39,7 +39,7 @@ import "../cover"
 import "../platform"
 import "../tidal"
 
-ARTWORK_SIZE :: 640
+ARTWORK_SIZE :: 320
 FAKE_TONE_SECONDS :: 30
 
 Queue_Item :: struct {
@@ -68,9 +68,10 @@ Track_Source :: struct {
 }
 
 Artwork :: struct {
-	pixels: []u8, // stb_image's
+	pixels: []u8, // stb_image's; freed once set_now_playing takes a copy
 	w, h:   int,
 	serial: u64, // the track it's for
+	sent:   bool, // already handed to set_now_playing for this serial
 }
 
 Playback :: struct {
@@ -387,6 +388,8 @@ playback_stop :: proc(s: ^State) {
 		pb.set_now_playing(&none)
 	}
 	s.library.playing = -1
+	s.heap_dirty = true
+	s.heap_trim_at = 0
 }
 
 // start_item makes queue item i the current track, from sample at, and
@@ -484,7 +487,7 @@ fake_artwork :: proc(pb: ^Playback, t: ^Track_Source) {
 	}
 	a := &pb.art if t == &pb.cur else &pb.next_art
 	artwork_free(a)
-	a^ = {pixels[:SIDE * SIDE * 4], SIDE, SIDE, t.serial}
+	a^ = {pixels = pixels[:SIDE * SIDE * 4], w = SIDE, h = SIDE, serial = t.serial}
 }
 
 // artwork_result takes an Artwork job's result.
@@ -506,7 +509,7 @@ artwork_result :: proc(s: ^State, res: ^Result, job: Artwork_Job) {
 		return
 	}
 	artwork_free(a)
-	a^ = {take(&img.pixels), img.w, img.h, job.serial}
+	a^ = {pixels = take(&img.pixels), w = img.w, h = img.h, serial = job.serial}
 }
 
 // stream_result takes a Stream job's result.
@@ -1068,10 +1071,11 @@ update_now_playing :: proc(s: ^State) {
 	}
 	duration := playback_duration(s)
 	art := pb.art.pixels if pb.art.serial == pb.cur.serial else nil
+	has_art := pb.art.serial == pb.cur.serial && (len(art) > 0 || pb.art.sent)
 	// A seek sends the target when asked for and the real position once
 	// the audio is there.
 	key: u64 = 14695981039346656037
-	for v in ([]u64{pb.cur.serial, u64(state), u64(pb.seek_id), u64(pb.status.seek_id), u64(duration * 10), u64(len(art) > 0)}) {
+	for v in ([]u64{pb.cur.serial, u64(state), u64(pb.seek_id), u64(pb.status.seek_id), u64(duration * 10), u64(has_art)}) {
 		key = (key ~ v) * 1099511628211
 	}
 	if item == nil {
@@ -1093,7 +1097,7 @@ update_now_playing :: proc(s: ^State) {
 		duration    = duration,
 		elapsed     = playback_position(s),
 		state       = state,
-		artwork_key = pb.art.serial if len(art) > 0 else 0,
+		artwork_key = pb.art.serial if has_art else 0,
 	}
 	if len(art) > 0 {
 		np.artwork = raw_data(art)
@@ -1101,6 +1105,11 @@ update_now_playing :: proc(s: ^State) {
 		np.artwork_height = u32(pb.art.h)
 	}
 	pb.set_now_playing(&np)
+	if len(art) > 0 {
+		cover.free_pixels(pb.art.pixels)
+		pb.art.pixels = nil
+		pb.art.sent = true
+	}
 }
 
 // queue_save writes the queue's file when its rows change, and its

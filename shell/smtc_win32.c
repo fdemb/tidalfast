@@ -507,7 +507,7 @@ void smtc_set(HWND window, const Now_Playing *np) {
   c->v->put_PlaybackStatus(c, status);
   if (g_updater) {
     bool new_track = !same(g_title, np->title) || !same(g_artist, np->artist) || !same(g_album, np->album);
-    uint64_t art_key = np->artwork ? np->artwork_key : 0;
+    uint64_t art_key = np->artwork_key;
     if (new_track) {
       show_track(np);
       keep(&g_title, np->title);

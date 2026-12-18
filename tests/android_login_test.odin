@@ -739,7 +739,7 @@ artwork_downloads_at_its_size :: proc(t: ^testing.T) {
 	for job in queued {
 		if p, artwork := job.payload.(app.Artwork_Job); artwork {
 			found = true
-			testing.expect_value(t, app.fetch_size(p.image), 640)
+			testing.expect_value(t, app.fetch_size(p.image), app.ARTWORK_SIZE)
 		}
 	}
 	testing.expect(t, found, "playing a track with a cover queues its artwork")

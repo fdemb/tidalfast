@@ -274,7 +274,7 @@ space_rows :: proc(space: []u8, n: int) -> (rows: []Row, loaded: []bool, ok: boo
 // whether both are there.
 view_init :: proc(v: ^Track_View) {
 	v.has_arena = false
-	if vmem.arena_init_growing(&v.arena) != nil {
+	if vmem.arena_init_growing(&v.arena, 64 << 10) != nil {
 		return
 	}
 	space, ok := space_reserve()

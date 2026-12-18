@@ -266,7 +266,7 @@ known_or_load :: proc(l: ^Loader, path: cstring, index: int, need: rune, res: ^L
 		return false
 	}
 	face.name = name
-	l.known[l.known_count] = {name, face.kb}
+	l.known[l.known_count] = {name = name, kb = face.kb}
 	l.known_count += 1
 	res.found = name
 	res.face = face

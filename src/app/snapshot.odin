@@ -19,6 +19,7 @@ package app
 import "base:runtime"
 import "core:fmt"
 import "core:log"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sync"
@@ -85,6 +86,10 @@ snapshot_asked :: proc "contextless" () {
 snapshot_main :: proc "c" (arg: rawptr) -> rawptr {
 	context = runtime.default_context()
 	context.logger = app_logger()
+	buf: [8192]u8
+	scratch: mem.Arena
+	mem.arena_init(&scratch, buf[:])
+	context.temp_allocator = mem.arena_allocator(&scratch)
 	m := (^Measure)(arg)
 	for {
 		sync.sema_wait(&m.snap_sema)
@@ -102,7 +107,6 @@ snapshot_main :: proc "c" (arg: rawptr) -> rawptr {
 			break
 		}
 	}
-	runtime.default_temp_allocator_destroy(&runtime.global_default_temp_allocator_data)
 	return nil
 }
 

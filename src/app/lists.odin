@@ -48,7 +48,7 @@ import "../jobs"
 import "../os_services"
 import "../sys"
 
-LIST_MEMORY_BUDGET :: 16 << 20
+LIST_MEMORY_BUDGET :: 8 << 20
 LIST_MEMORY_MAX :: 64
 LIST_DISK_BUDGET :: 50 << 20
 COVER_DISK_BUDGET :: 50 << 20
@@ -838,10 +838,24 @@ disk_main :: proc "c" (arg: rawptr) -> rawptr {
 	context = runtime.default_context()
 	context.logger = app_logger()
 	d := (^Data)(arg)
+	temp: vmem.Arena
+	temp_on := false
 	for {
+		if temp_on {
+			if queued, _ := jobs.pending(&d.lists.queue); queued == 0 {
+				vmem.arena_destroy(&temp)
+				temp_on = false
+			}
+		}
 		job, ticket, ok := jobs.pop_wait(&d.lists.queue)
 		if !ok {
 			break
+		}
+		if !temp_on && vmem.arena_init_growing(&temp, 64 << 10) == nil {
+			temp_on = true
+		}
+		if temp_on {
+			context.temp_allocator = vmem.arena_allocator(&temp)
 		}
 		res, reply := disk_run(d, job)
 		free_all(context.temp_allocator)
@@ -856,7 +870,9 @@ disk_main :: proc "c" (arg: rawptr) -> rawptr {
 		}
 		jobs.done(&d.lists.queue)
 	}
-	runtime.default_temp_allocator_destroy(&runtime.global_default_temp_allocator_data)
+	if temp_on {
+		vmem.arena_destroy(&temp)
+	}
 	return nil
 }
 

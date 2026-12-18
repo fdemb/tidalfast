@@ -24,7 +24,7 @@ PAGE_SIZE :: 2048
 COLOR_PAGE_SIZE :: 1024
 PAGE_START_SHIFT :: 2 // a page starts at its full side >> this
 MAX_PAGES :: 8
-ATLAS_CAPACITY :: 16384 // glyph slots, kept under three quarters full
+ATLAS_CAPACITY :: 8192 // glyph slots, kept under three quarters full
 SUBPIXEL_STEPS :: 4
 // Rasterizing stops for the frame after this long; the rest of the new
 // glyphs show up over the next frames instead of one frame stalling. A page

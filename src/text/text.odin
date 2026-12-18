@@ -89,9 +89,9 @@ ICON_SIGN_OUT :: "\ue42a" // Icon
 ICON_USER :: "\ue4c2" // Icon
 
 MAX_FACES :: 32 // also kb_text_shape's font stack limit
-FALLBACK_CAPACITY :: 4096 // to start with; it doubles when three quarters full
-RUN_CAPACITY :: 8192 // slots; the cache holds at most half that
-GLYPH_POOL :: 1 << 18
+FALLBACK_CAPACITY :: 256 // to start with; it doubles when three quarters full
+RUN_CAPACITY :: 4096 // slots; the cache holds at most half that
+GLYPH_POOL :: 1 << 17
 SHAPER_MEMORY :: 8 << 20
 // A cached run nobody drew for this many frames is dropped at the next sweep.
 EVICT_AFTER :: 600
@@ -120,19 +120,19 @@ Glyph :: struct {
 // A shaped string. Pointers returned by shape stay valid until the next
 // begin_frame.
 Run :: struct {
-	key:       u64, // 0 marks an empty cache slot
-	glyphs:    []Glyph,
-	width:     f32, // points
-	ascent:    f32,
-	descent:   f32,
-	size:      f32,
-	font:      Font,
-	rtl:       bool, // paragraph direction
+	key:        u64, // 0 marks an empty cache slot
+	glyphs:     []Glyph,
+	width:      f32, // points
+	ascent:     f32,
+	descent:    f32,
+	size:       f32,
+	generation: u32,
+	last_used:  u32,
+	font:       Font,
+	rtl:        bool, // paragraph direction
 	// Shaped while a font it needs was loading: those characters have no
 	// glyph or draw blank. shape reshapes it once State.generation moves on.
-	pending:   bool,
-	generation: u64,
-	last_used: u64,
+	pending:    bool,
 }
 
 Metrics :: struct {
@@ -227,9 +227,6 @@ init :: proc(t: ^State, wake: proc "c" () = nil) -> bool {
 		return false
 	}
 	t.fallback_cache = cache[:FALLBACK_CAPACITY]
-	for &c in t.coverage {
-		c = make([]u8, 0x10000 / 4)
-	}
 	t.runs = make([]Run, RUN_CAPACITY)
 	t.pool = make([]Glyph, GLYPH_POOL)
 	t.shaper_memory = make([]byte, SHAPER_MEMORY)
@@ -242,20 +239,22 @@ init :: proc(t: ^State, wake: proc "c" () = nil) -> bool {
 			return false
 		}
 		t.face_count += 1
-		t.loader.known[font] = {t.faces[font].name, t.faces[font].kb}
+		t.loader.known[font] = {name = t.faces[font].name, kb = t.faces[font].kb}
+		// Weights of a shared variable font share one cmap and one coverage bitmap.
+		shared_cov: []u8
+		if t.faces[font].blob == nil && raw_data(t.faces[font].file) != nil {
+			for other in Font(0) ..< font {
+				if raw_data(t.faces[other].file) == raw_data(t.faces[font].file) {
+					shared_cov = t.coverage[other]
+					break
+				}
+			}
+		}
+		t.coverage[font] = shared_cov if shared_cov != nil else make([]u8, 0x10000 / 4)
 	}
 	render.init_step(&t.init_steps, "text_fonts")
 	t.loader.known_count = len(Font)
 	t.loader.wake = wake
-	loader_start(&t.loader)
-	for font in Font {
-		if font == .Icon || font == .Icon_Fill {
-			continue // drawn only with their own ICON_ strings
-		}
-		for r in PREWARM {
-			fallback_face(t, font, r)
-		}
-	}
 	return true
 }
 
@@ -312,8 +311,8 @@ shape :: proc(t: ^State, font: Font, size: f32, s: string) -> ^Run {
 	slot, found := run_slot(t.runs, key)
 	if found {
 		run := &t.runs[slot]
-		run.last_used = t.frame
-		if !run.pending || run.generation == t.generation {
+		run.last_used = u32(t.frame)
+		if !run.pending || run.generation == u32(t.generation) {
 			return run
 		}
 	}
@@ -321,7 +320,7 @@ shape :: proc(t: ^State, font: Font, size: f32, s: string) -> ^Run {
 	t.stats.shaped += 1
 	shaped := shape_uncached(t, font, size, s)
 	shaped.key = key
-	shaped.last_used = t.frame
+	shaped.last_used = u32(t.frame)
 	// Shaping never touches the run table, so slot is still key's slot. A
 	// pending run being replaced leaves its old glyphs for the next sweep.
 	if (found || t.run_count < RUN_CAPACITY / 2) && t.pool_used + len(shaped.glyphs) <= len(t.pool) {
@@ -391,7 +390,7 @@ sweep :: proc(t: ^State, max_age: u64) {
 	t.cache_full = false
 	survivors := make([dynamic]Run, 0, t.run_count, context.temp_allocator)
 	for run in t.runs {
-		if run.key != 0 && t.frame - run.last_used <= max_age {
+		if run.key != 0 && u32(t.frame) - run.last_used <= u32(max_age) {
 			append(&survivors, run)
 		}
 	}
@@ -464,7 +463,7 @@ shape_uncached :: proc(t: ^State, font: Font, size: f32, s: string) -> Run {
 		font       = font,
 		ascent     = primary.ascent * size,
 		descent    = primary.descent * size,
-		generation = t.generation,
+		generation = u32(t.generation),
 	}
 	// kb_text_shape crashes on no codepoints, and text at size 0 is nothing.
 	if len(s) == 0 || !(size > 0) {

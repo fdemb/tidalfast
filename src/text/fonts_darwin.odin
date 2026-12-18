@@ -14,7 +14,7 @@ import "../../third_party/kbts"
 import "../sys"
 
 SIZED_FONTS :: 16
-SCRATCH_SIZE :: 256 // glyphs bigger than this get their own bitmap context
+SCRATCH_SIZE :: 128 // glyphs bigger than this get their own bitmap context
 
 // Font_Ref is a CTFontRef. The loader takes one in a request for a font
 // CoreText picked while shaping.
@@ -46,16 +46,20 @@ Raster :: struct {
 
 @(private)
 raster_init :: proc(r: ^Raster) {
-	r.srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB)
 	r.scratch = bitmap_context(r, false, SCRATCH_SIZE, SCRATCH_SIZE)
-	r.color_scratch = bitmap_context(r, true, SCRATCH_SIZE, SCRATCH_SIZE)
 }
 
 @(private)
 raster_destroy :: proc(r: ^Raster) {
-	CGContextRelease(r.scratch)
-	CGContextRelease(r.color_scratch)
-	CGColorSpaceRelease(r.srgb)
+	if r.scratch != nil {
+		CGContextRelease(r.scratch)
+	}
+	if r.color_scratch != nil {
+		CGContextRelease(r.color_scratch)
+	}
+	if r.srgb != nil {
+		CGColorSpaceRelease(r.srgb)
+	}
 }
 
 @(private)
@@ -256,23 +260,58 @@ known_or_load :: proc(l: ^Loader, ct: CTFontRef, need: rune, res: ^Load_Result) 
 	if !font_path(ct, path[:]) {
 		return false
 	}
-	data, ok := sys.map_file(cstring(&path[0]))
-	if !ok {
-		return false
-	}
-	index := 0
-	if kbts.FontCount(data) > 1 {
-		index = collection_index(data, ct)
-	}
+	path_key := hash.fnv64a(transmute([]byte)string(cstring(&path[0])))
 	face: Face
-	if !load_face(&face, ct, data, index, true, need) {
-		sys.unmap_file(data)
-		return false
+	shared := false
+	for &k in l.known[:l.known_count] {
+		if k.file_key != 0 && k.file_key == path_key {
+			if need >= 0 && kbts.CodepointToGlyphId(&k.kb, need) == 0 {
+				return false
+			}
+			face.kb = k.kb
+			face.file = k.file
+			face.trak = k.trak
+			face.units_per_em = k.units_per_em
+			face.ascent = k.ascent
+			face.descent = k.descent
+			if !face_native_init(&face, ct, 0) {
+				return false
+			}
+			face.ascent = f32(CTFontGetAscent(face.ct)) / BASE_SIZE
+			face.descent = f32(CTFontGetDescent(face.ct)) / BASE_SIZE
+			shared = true
+			break
+		}
+	}
+	file_key: u64
+	if !shared {
+		data, ok := sys.map_file(cstring(&path[0]))
+		if !ok {
+			return false
+		}
+		font_count := kbts.FontCount(data)
+		index := collection_index(data, ct) if font_count > 1 else 0
+		if !load_face(&face, ct, data, index, true, need) {
+			sys.unmap_file(data)
+			return false
+		}
+		if font_count == 1 {
+			file_key = path_key
+		}
 	}
 	if need >= 0 {
 		warm_face(&face, need)
 	}
-	l.known[l.known_count] = {name, face.kb}
+	l.known[l.known_count] = {
+		name         = name,
+		file_key     = file_key,
+		kb           = face.kb,
+		file         = face.file,
+		trak         = face.trak,
+		units_per_em = face.units_per_em,
+		ascent       = face.ascent,
+		descent      = face.descent,
+	}
 	l.known_count += 1
 	res.found = name
 	res.face = face
@@ -576,6 +615,14 @@ bitmap_context :: proc(r: ^Raster, color: bool, w, h: int) -> CGContextRef {
 rasterize :: proc(a: ^Atlas, face: ^Face, px_size, size: f32, glyph: u16, w, h: int, origin: [2]f64) -> []byte {
 	font := raster_font(face, px_size, size)
 	color := face.color
+	if color {
+		if a.raster.srgb == nil {
+			a.raster.srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB)
+		}
+		if a.raster.color_scratch == nil && w <= SCRATCH_SIZE && h <= SCRATCH_SIZE {
+			a.raster.color_scratch = bitmap_context(&a.raster, true, SCRATCH_SIZE, SCRATCH_SIZE)
+		}
+	}
 	ctx := a.raster.color_scratch if color else a.raster.scratch
 	ctx_h := SCRATCH_SIZE
 	own := w > SCRATCH_SIZE || h > SCRATCH_SIZE

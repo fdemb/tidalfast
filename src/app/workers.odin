@@ -369,7 +369,8 @@ worker_main :: proc "c" (arg: rawptr) -> rawptr {
 	context = runtime.default_context()
 	context.logger = app_logger()
 	d := (^Data)(arg)
-	temp_given := false
+	temp_arena: vmem.Arena
+	temp_on := false
 	temp := &d.worker_temps[sync.atomic_add(&d.worker_count, 1) % WORKERS]
 	for {
 		job: Job
@@ -377,11 +378,13 @@ worker_main :: proc "c" (arg: rawptr) -> rawptr {
 		// A 429 or an anti-abuse 403 holds back everything that would talk
 		// to TIDAL, cover downloads included, until its Retry-After has
 		// passed. A failed token refresh holds back the jobs that send the
-		// tokens. Other jobs still run. A worker that may wait gives its
-		// scratch pages back first.
+		// tokens. Other jobs still run. A worker that may wait destroys its
+		// scratch arena first, giving every page back to the system.
 		gate, can_run := gate_remaining(d)
-		if queued, _ := jobs.pending(&d.queue); queued == 0 || gate > 0 {
-			temp_give_back(&temp_given)
+		if temp_on {
+			if queued, _ := jobs.pending(&d.queue); queued == 0 || gate > 0 {
+				worker_temp_clear(temp, &temp_arena, &temp_on)
+			}
 		}
 		if gate > 0 {
 			ok, stopped: bool
@@ -405,10 +408,17 @@ worker_main :: proc "c" (arg: rawptr) -> rawptr {
 				continue
 			}
 		}
-		temp_take_back(&temp_given)
+		if !temp_on && vmem.arena_init_growing(&temp_arena, 256 << 10) == nil {
+			temp_on = true
+			sync.mutex_lock(&temp.mutex)
+			temp.arena = &temp_arena
+			sync.mutex_unlock(&temp.mutex)
+		}
+		if temp_on {
+			context.temp_allocator = vmem.arena_allocator(&temp_arena)
+		}
 		res := run_job(d, job)
 		free_all(context.temp_allocator)
-		temp_publish(temp)
 		if retry_later(d, res) {
 			again := requeued(job, res)
 			result_free(&res)
@@ -433,8 +443,9 @@ worker_main :: proc "c" (arg: rawptr) -> rawptr {
 		jobs.done(&d.queue)
 		d.wake()
 	}
-	sync.atomic_store(&temp.base, 0)
-	runtime.default_temp_allocator_destroy(&runtime.global_default_temp_allocator_data)
+	if temp_on {
+		worker_temp_clear(temp, &temp_arena, &temp_on)
+	}
 	return nil
 }
 
@@ -481,13 +492,6 @@ refresh_failed :: proc(d: ^Data) {
 	}
 }
 
-// A worker's temp arena is one 4 MB block, and parsing a page of tracks
-// dirties about 750 KB of it. Rolling the arena back keeps those pages, so
-// with nothing left to do a worker gives back all but TEMP_KEEP of the block
-// to the system, and takes it back before its next job.
-@(private = "file")
-TEMP_KEEP :: 64 << 10
-
 // temp_tail is the whole pages, page bytes each, of a block at base,
 // capacity bytes long, past its first keep bytes. Empty if there are none.
 temp_tail :: proc(base: uintptr, capacity, keep, page: uint) -> (start: rawptr, size: uint) {
@@ -499,45 +503,20 @@ temp_tail :: proc(base: uintptr, capacity, keep, page: uint) -> (start: rawptr, 
 	return rawptr(from), uint(to - from)
 }
 
-@(private = "file")
-temp_range :: proc() -> (start: rawptr, size: uint) {
-	b := runtime.global_default_temp_allocator_data.arena.curr_block
-	if b == nil {
-		return nil, 0
-	}
-	return temp_tail(uintptr(b.base), b.capacity, TEMP_KEEP, uint(sys.page_size()))
-}
-
-// Worker_Temp is where a worker's temp block is, for the memory breakdown
-// to count its pages. base is 0 for none (atomic).
+// Worker_Temp is a worker's scratch arena, for the memory breakdown to
+// count its pages. arena is nil while the worker is idle.
 Worker_Temp :: struct {
-	base: uintptr,
-	size: uint,
+	mutex: sync.Mutex,
+	arena: ^vmem.Arena,
 }
 
 @(private = "file")
-temp_publish :: proc(t: ^Worker_Temp) {
-	b := runtime.global_default_temp_allocator_data.arena.curr_block
-	if b == nil {
-		return
-	}
-	sync.atomic_store(&t.size, b.capacity)
-	sync.atomic_store(&t.base, uintptr(b.base))
-}
-
-@(private = "file")
-temp_give_back :: proc(given: ^bool) {
-	if start, size := temp_range(); size > 0 && !given^ {
-		given^ = pages_give_back(start, size)
-	}
-}
-
-@(private = "file")
-temp_take_back :: proc(given: ^bool) {
-	if start, size := temp_range(); size > 0 && given^ {
-		pages_take_back(start, size)
-	}
-	given^ = false
+worker_temp_clear :: proc(t: ^Worker_Temp, a: ^vmem.Arena, on: ^bool) {
+	sync.mutex_lock(&t.mutex)
+	t.arena = nil
+	sync.mutex_unlock(&t.mutex)
+	vmem.arena_destroy(a)
+	on^ = false
 }
 
 // retry_later says whether a job should go back in the queue instead of

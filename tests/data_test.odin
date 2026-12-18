@@ -147,10 +147,10 @@ cover_slots_drawn_lately_are_never_overwritten :: proc(t: ^testing.T) {
 		add_ready(c, fmt.tprint(i), 80, 10)
 	}
 	// Drawn two frames ago, so a frame in flight may still sample them:
-	// the new cover opens a page over the budget instead.
+	// the new cover opens a 1x1 page over the budget instead.
 	e := add_ready(c, "late", 80, 12)
 	testing.expect_value(t, int(e.page), 1)
-	testing.expect_value(t, c.bytes, 2 * cover.page_bytes(80))
+	testing.expect_value(t, c.bytes, cover.page_bytes(80) + 80 * 80 * 4)
 
 	// trim gives back the page drawn longest ago, never one drawn in the
 	// current frame.
@@ -186,10 +186,10 @@ cover_forget_gives_back_every_page :: proc(t: ^testing.T) {
 	waiting := cover.lookup(c, cover.key_of("waiting", 80))
 	testing.expect(t, waiting != nil && waiting.state == .Wanted)
 
-	// It goes in a new page, which needs a texture, when it comes.
+	// It goes in a new 1x1 page, which needs a texture, when it comes.
 	e, page := cover.place(c, cover.key_of("waiting", 80), 4, 0)
 	testing.expect(t, e != nil && page != nil && page.texture == 0)
-	testing.expect_value(t, c.bytes, cover.page_bytes(80))
+	testing.expect_value(t, c.bytes, 80 * 80 * 4)
 }
 
 @(test)
@@ -204,13 +204,49 @@ cover_pages_hold_one_size_each :: proc(t: ^testing.T) {
 	testing.expect_value(t, [2]int{cols, side}, [2]int{3, 552})
 	cols, side = cover.page_layout(1280)
 	testing.expect_value(t, [2]int{cols, side}, [2]int{1, 1280})
-	testing.expect_value(t, c.bytes, cover.page_bytes(80) + cover.page_bytes(184) + cover.page_bytes(1280))
+	testing.expect_value(t, c.bytes, (80 * 80 + 184 * 184 + 1280 * 1280) * 4)
 
 	// Removing a cover frees its slot for the next one of that size.
 	cover.remove(c, small)
 	again := add_ready(c, "c", 80, 2)
 	testing.expect_value(t, [2]u8{again.page, again.slot}, [2]u8{0, 0})
 	testing.expect_value(t, c.ready, 3)
+}
+
+@(test)
+cover_pages_grow_as_covers_arrive :: proc(t: ^testing.T) {
+	c := new(cover.Cache, context.temp_allocator)
+	cover.init(c, 64 << 20)
+	add_ready(c, "0", 80, 1)
+	w, h := cover.page_size(&c.pages[0])
+	testing.expect_value(t, [2]int{w, h}, [2]int{80, 80})
+	testing.expect_value(t, c.bytes, 80 * 80 * 4)
+
+	add_ready(c, "1", 80, 2)
+	w, h = cover.page_size(&c.pages[0])
+	testing.expect_value(t, [2]int{w, h}, [2]int{640, 80})
+	testing.expect_value(t, c.bytes, 640 * 80 * 4)
+
+	for i in 2 ..< 9 {
+		add_ready(c, fmt.tprint(i), 80, u64(i + 1))
+	}
+	w, h = cover.page_size(&c.pages[0])
+	testing.expect_value(t, [2]int{w, h}, [2]int{640, 160})
+	testing.expect_value(t, c.bytes, 640 * 160 * 4)
+
+	for i in 9 ..< 17 {
+		add_ready(c, fmt.tprint(i), 80, u64(i + 1))
+	}
+	w, h = cover.page_size(&c.pages[0])
+	testing.expect_value(t, [2]int{w, h}, [2]int{640, 320})
+	testing.expect_value(t, c.bytes, 640 * 320 * 4)
+
+	for i in 17 ..< 33 {
+		add_ready(c, fmt.tprint(i), 80, u64(i + 1))
+	}
+	w, h = cover.page_size(&c.pages[0])
+	testing.expect_value(t, [2]int{w, h}, [2]int{640, 640})
+	testing.expect_value(t, c.bytes, cover.page_bytes(80))
 }
 
 @(test)
@@ -605,4 +641,35 @@ pages_give_back_then_take_back :: proc(t: ^testing.T) {
 	block[0] = 2
 	block[SIZE - 1] = 3
 	testing.expect_value(t, block[0] + block[SIZE - 1], 5)
+}
+
+@(test)
+frame_arena_reclaims_tail_after_spike :: proc(t: ^testing.T) {
+	SIZE :: 1 << 20
+	block, err := virtual.reserve_and_commit(SIZE)
+	testing.expect_value(t, err, nil)
+	defer virtual.release(raw_data(block), SIZE)
+
+	s := new(app.State, context.temp_allocator)
+	s.frame_arena = {data = block}
+	alloc := runtime.Allocator{app.frame_allocator_proc, s}
+
+	// A spike past FRAME_KEEP dirties the tail, and reset gives it back.
+	spike, aerr := make([]u8, 512 << 10, alloc)
+	testing.expect_value(t, aerr, nil)
+	spike[0] = 1
+	spike[len(spike) - 1] = 2
+	app.frame_arena_reset(s)
+	testing.expect(t, s.frame_reclaimed_to > app.FRAME_KEEP)
+	testing.expect_value(t, s.frame_reclaimed_from, app.FRAME_KEEP)
+
+	// A second spike takes the pages back cleanly and stays writable.
+	again, aerr2 := make([]u8, 384 << 10, alloc)
+	testing.expect_value(t, aerr2, nil)
+	again[0] = 3
+	again[len(again) - 1] = 4
+	testing.expect_value(t, again[0] + again[len(again) - 1], 7)
+	testing.expect(t, s.frame_reclaimed_from >= 384 << 10)
+	app.frame_arena_reset(s)
+	testing.expect_value(t, s.frame_reclaimed_from, app.FRAME_KEEP)
 }

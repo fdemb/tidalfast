@@ -52,7 +52,7 @@ import "core:time"
 import "../sys"
 
 FRAMES_IN_FLIGHT :: 3
-INITIAL_INSTANCES :: 4096
+INITIAL_INSTANCES :: 1024
 HIDDEN_POLL :: 0.25 // seconds, see Renderer.hidden
 MAX_BATCHES :: 4096
 MAX_CLIP_DEPTH :: 64

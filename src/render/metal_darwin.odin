@@ -19,9 +19,10 @@ Gpu :: struct {
 	// The backdrop's region of the frame at half size, then the blur's
 	// levels, each half the one before. Made for the region's size and kept
 	// until it changes, with the blur in levels[0] kept for blurred_hash.
-	scene:     id, // id<MTLTexture>, the drawable's format
-	levels:    [MAX_BLUR_LEVELS]id,
-	level_size: [MAX_BLUR_LEVELS + 1][2]int, // the scene's, then the levels
+	scene:       id, // id<MTLTexture>, the drawable's format
+	levels:      [MAX_BLUR_LEVELS]id,
+	level_count: int,
+	level_size:  [MAX_BLUR_LEVELS + 1][2]int, // the scene's, then the levels
 	region_size: [2]int, // in the drawable's pixels
 	blurred_hash: u64, // Backdrop_Pass.hash of what levels[0] holds, 0 for nothing
 	// Triple buffering. Each frame writes into buffers[slot] while the GPU may
@@ -357,8 +358,10 @@ end_frame :: proc(r: ^Renderer) {
 	cmd := send(g.queue, sels.command_buffer)
 	draw_calls := 0
 	blurred: id
-	if r.backdrop.batch >= 0 {
+	if r.backdrop.batch >= 0 && tex_w > 1 && tex_h > 1 {
 		blurred, draw_calls = encode_backdrop(r, cmd)
+	} else if g.scene != nil {
+		backdrop_release(g)
 	}
 
 	enc := begin_pass(cmd, texture, r.clear)
@@ -443,7 +446,7 @@ encode_backdrop :: proc(r: ^Renderer, cmd: id) -> (blurred: id, draw_calls: int)
 	g := &r.gpu
 	bd := r.backdrop
 	w, h := int(bd.region.z - bd.region.x), int(bd.region.w - bd.region.y)
-	if g.blur_down == nil || !backdrop_textures(r, w, h) {
+	if g.blur_down == nil || !backdrop_textures(r, w, h, bd.levels - 1) {
 		return nil, 0
 	}
 	if bd.hash == g.blurred_hash {
@@ -486,26 +489,33 @@ blur_pass :: proc(cmd, pipeline, src, dst: id, src_size: [2]int) {
 	send(enc, sels.end_encoding)
 }
 
-// backdrop_textures makes the scene texture for a region w by h pixels
-// and the levels under it, unless they're that size already.
 @(private)
-backdrop_textures :: proc(r: ^Renderer, w, h: int) -> bool {
-	g := &r.gpu
-	if g.scene != nil && g.region_size == {w, h} {
-		return true
-	}
+backdrop_release :: proc(g: ^Gpu) {
 	release(g.scene)
+	g.scene = nil
 	for &t in g.levels {
 		release(t)
 		t = nil
 	}
+	g.level_count = 0
 	g.region_size = {}
 	g.blurred_hash = 0
+}
+
+// backdrop_textures makes the scene texture for a region w by h pixels
+// and the needed levels under it, unless they're already ready.
+@(private)
+backdrop_textures :: proc(r: ^Renderer, w, h, needed: int) -> bool {
+	g := &r.gpu
+	if g.scene != nil && g.region_size == {w, h} && g.level_count >= needed {
+		return true
+	}
+	backdrop_release(g)
 	pixel_format := msg_proc(proc "c" (id, SEL) -> MTL.PixelFormat)(g.layer, sel_registerName("pixelFormat"))
 	g.level_size[0] = {max((w + 1) / 2, 1), max((h + 1) / 2, 1)}
 	g.scene = render_texture(r, pixel_format, g.level_size[0].x, g.level_size[0].y)
 	ok := g.scene != nil
-	for i in 0 ..< MAX_BLUR_LEVELS {
+	for i in 0 ..< needed {
 		size := g.level_size[i]
 		g.level_size[i + 1] = {max((size.x + 1) / 2, 1), max((size.y + 1) / 2, 1)}
 		g.levels[i] = render_texture(r, .RGBA16Float, g.level_size[i + 1].x, g.level_size[i + 1].y)
@@ -513,6 +523,7 @@ backdrop_textures :: proc(r: ^Renderer, w, h: int) -> bool {
 	}
 	if ok {
 		g.region_size = {w, h}
+		g.level_count = needed
 	}
 	return ok
 }

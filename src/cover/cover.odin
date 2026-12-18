@@ -98,6 +98,8 @@ Page :: struct {
 	texture: render.Texture, // zero until the caller creates it, see place
 	px:      u16, // the covers' size; 0 for a free page
 	cols:    u8,
+	alloc_w: u8, // allocated width and height in slots; grows up to cols x cols
+	alloc_h: u8,
 	used:    u64, // a bit per slot
 }
 
@@ -112,7 +114,10 @@ Cache :: struct {
 }
 
 init :: proc(c: ^Cache, budget: int) {
-	c^ = {}
+	// Skip zeroing an empty cache so its untouched pages stay off the footprint.
+	if c.used != 0 || c.bytes != 0 {
+		c^ = {}
+	}
 	c.budget = budget
 }
 
@@ -230,37 +235,79 @@ page_layout :: proc(px: int) -> (cols, side: int) {
 	return cols, cols * px
 }
 
-// page_bytes is what a page of px covers costs: RGBA8, no mipmaps.
+// page_bytes is what a full page of px covers costs: RGBA8, no mipmaps.
 page_bytes :: proc(px: int) -> int {
 	_, side := page_layout(px)
 	return side * side * 4
 }
 
+// page_size is the page's current texture size in texels.
+page_size :: proc(pg: ^Page) -> (w, h: int) {
+	return int(pg.alloc_w) * int(pg.px), int(pg.alloc_h) * int(pg.px)
+}
+
+// page_current_bytes is what the page's current texture costs: RGBA8, no mipmaps.
+page_current_bytes :: proc(pg: ^Page) -> int {
+	w, h := page_size(pg)
+	return w * h * 4
+}
+
+@(private)
+page_grow_dims :: proc(cols, cur_w, cur_h, slot: int) -> (w, h: int) {
+	col := slot % cols
+	row := slot / cols
+	w = cols if (col > 0 || row > 0) else max(cur_w, 1)
+	h = max(cur_h, 1)
+	if h < row + 1 {
+		for h < row + 1 {
+			h *= 2
+		}
+		h = min(h, cols)
+	}
+	return w, h
+}
+
 // place finds the pixels of key's entry a slot and marks it Ready. It takes
-// a free slot in a page of the same size, else opens a new page while the
-// pages fit the budget, else reuses the least recently used cover of that
-// size, else opens a page over the budget, which trim gives back later. A
+// a free slot in a page of the same size (growing the page texture as rows
+// fill, up to cols x cols), else opens a new 1x1 page while the pages fit
+// the budget, else reuses the least recently used cover of that size, else
+// grows or opens a page over the budget, which trim gives back later. A
 // reused slot's cover wasn't drawn in the last render.FRAMES_IN_FLIGHT
 // frames, so no frame the GPU may still be drawing samples it. When the
-// returned page has no texture yet, the caller creates one of
-// page_layout's side. Nil if the entry is gone or Ready, or there's no
-// room at all.
+// returned page has no texture yet, or its texture is smaller than
+// page_size(page), the caller creates or grows it. Nil if the entry is gone
+// or Ready, or there's no room at all.
 place :: proc(c: ^Cache, key: u64, frame: u64, now: f64) -> (e: ^Entry, page: ^Page) {
 	e = lookup(c, key)
 	if e == nil || e.state == .Ready {
 		return nil, nil
 	}
 	px := int(e.px)
+	slot_bytes := px * px * 4
 	p, slot := -1, -1
+	grow_p, grow_slot, grow_w, grow_h, grow_delta := -1, -1, 0, 0, 0
 	for &pg, i in c.pages {
 		if int(pg.px) == px {
 			if free := free_slot(&pg); free >= 0 {
-				p, slot = i, free
-				break
+				nw, nh := page_grow_dims(int(pg.cols), int(pg.alloc_w), int(pg.alloc_h), free)
+				delta := (nw * nh - int(pg.alloc_w) * int(pg.alloc_h)) * slot_bytes
+				if delta == 0 {
+					p, slot = i, free
+					break
+				}
+				if grow_p < 0 {
+					grow_p, grow_slot, grow_w, grow_h, grow_delta = i, free, nw, nh, delta
+				}
 			}
 		}
 	}
-	if p < 0 && c.bytes + page_bytes(px) <= c.budget {
+	if p < 0 && grow_p >= 0 && c.bytes + grow_delta <= c.budget {
+		p, slot = grow_p, grow_slot
+		c.pages[p].alloc_w = u8(grow_w)
+		c.pages[p].alloc_h = u8(grow_h)
+		c.bytes += grow_delta
+	}
+	if p < 0 && grow_p < 0 && c.bytes + slot_bytes <= c.budget {
 		p = open_page(c, px)
 		slot = 0 if p >= 0 else -1
 	}
@@ -275,6 +322,12 @@ place :: proc(c: ^Cache, key: u64, frame: u64, now: f64) -> (e: ^Entry, page: ^P
 			p, slot = int(oldest.page), int(oldest.slot)
 			remove(c, oldest)
 		}
+	}
+	if p < 0 && grow_p >= 0 {
+		p, slot = grow_p, grow_slot
+		c.pages[p].alloc_w = u8(grow_w)
+		c.pages[p].alloc_h = u8(grow_h)
+		c.bytes += grow_delta
 	}
 	if p < 0 {
 		p = open_page(c, px)
@@ -309,8 +362,8 @@ open_page :: proc(c: ^Cache, px: int) -> int {
 	for &pg, i in c.pages {
 		if pg.px == 0 {
 			cols, _ := page_layout(px)
-			pg = {px = u16(px), cols = u8(cols)}
-			c.bytes += page_bytes(px)
+			pg = {px = u16(px), cols = u8(cols), alloc_w = 1, alloc_h = 1}
+			c.bytes += px * px * 4
 			return i
 		}
 	}
@@ -368,7 +421,7 @@ trim :: proc(c: ^Cache, frame: u64, out: []render.Texture) -> int {
 			out[n] = pg.texture
 			n += 1
 		}
-		c.bytes -= page_bytes(int(pg.px))
+		c.bytes -= page_current_bytes(pg)
 		pg^ = {}
 	}
 	return n
@@ -393,7 +446,7 @@ forget :: proc(c: ^Cache, out: []render.Texture) -> int {
 			out[n] = pg.texture
 			n += 1
 		}
-		c.bytes -= page_bytes(int(pg.px))
+		c.bytes -= page_current_bytes(&pg)
 		pg = {}
 	}
 	return n

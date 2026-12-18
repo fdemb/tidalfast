@@ -1,7 +1,6 @@
 package app
 
 import "core:fmt"
-import "core:strings"
 
 // Fake tracks for the test screens and the library table: song titles and
 // artists in several scripts, mixed into ROW_COUNT rows with made-up albums,
@@ -181,18 +180,39 @@ SUFFIXES := [?]string{"", "", "", "", " (Remastered 2011)", " - Live at Wembley"
 make_rows :: proc(allocator := context.allocator) -> []Row {
 	context.allocator = allocator
 	rows := make([]Row, ROW_COUNT)
+	titles := make([]string, len(TITLES) * len(SUFFIXES), context.temp_allocator)
+	dates := make([]string, 10 * 12 * 28, context.temp_allocator)
+	durations: [400]string
 	for &row, i in rows {
 		h := u32(i) * 2654435761
-		title := TITLES[(h >> 8) % len(TITLES)]
-		suffix := SUFFIXES[(h >> 20) % len(SUFFIXES)]
-		row.title = fmt.aprintf("%s%s", title, suffix)
-		row.artist = strings.clone(ARTISTS[(h >> 14) % len(ARTISTS)])
-		row.album = strings.clone(ALBUMS[(h >> 11) % len(ALBUMS)])
-		day := (h >> 3) % 28 + 1
-		row.added = fmt.aprintf("%s %d, %d", MONTHS[(h >> 17) % 12], day, 2016 + (ROW_COUNT - i) * 9 / ROW_COUNT)
-		seconds := 95 + int(h >> 4) % 400
+		ti := int((h >> 8) % len(TITLES))
+		si := int((h >> 20) % len(SUFFIXES))
+		if SUFFIXES[si] == "" {
+			row.title = TITLES[ti]
+		} else {
+			key := ti * len(SUFFIXES) + si
+			if titles[key] == "" {
+				titles[key] = fmt.aprintf("%s%s", TITLES[ti], SUFFIXES[si])
+			}
+			row.title = titles[key]
+		}
+		row.artist = ARTISTS[(h >> 14) % len(ARTISTS)]
+		row.album = ALBUMS[(h >> 11) % len(ALBUMS)]
+		month := int((h >> 17) % 12)
+		day := int((h >> 3) % 28)
+		year := (ROW_COUNT - i) * 9 / ROW_COUNT
+		dkey := (year * 12 + month) * 28 + day
+		if dates[dkey] == "" {
+			dates[dkey] = fmt.aprintf("%s %d, %d", MONTHS[month], day + 1, 2016 + year)
+		}
+		row.added = dates[dkey]
+		off := int(h >> 4) % 400
+		seconds := 95 + off
 		row.seconds = seconds
-		row.duration = fmt.aprintf("%d:%02d", seconds / 60, seconds % 60)
+		if durations[off] == "" {
+			durations[off] = fmt.aprintf("%d:%02d", seconds / 60, seconds % 60)
+		}
+		row.duration = durations[off]
 	}
 	return rows
 }

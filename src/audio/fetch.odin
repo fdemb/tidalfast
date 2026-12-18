@@ -308,18 +308,46 @@ fetch_main :: proc "c" (arg: rawptr) -> rawptr {
 	context = runtime.default_context()
 	st := (^Stream)(arg)
 	context.logger = st.logger
-	sync.once_do(&curl_once, proc() {curl.global_init(curl.GLOBAL_DEFAULT)})
-	h := curl.easy_init()
+	temp: vmem.Arena
+	temp_on := false
+	h: ^curl.CURL
 	failures := 0
 	last_gen: u64
 	for {
 		sync.lock(&st.mutex)
-		for !st.stop && (!st.active || st.failed || (st.length >= 0 && st.win_end >= st.length) || (st.dash && st.seg_next >= len(st.seg_urls)) || window_full(st)) {
-			sync.cond_wait(&st.cond, &st.mutex)
+		if !st.stop && !st.active && h != nil {
+			sync.unlock(&st.mutex)
+			curl.easy_cleanup(h)
+			h = nil
+			continue
+		}
+		if !st.stop && (!st.active || st.failed || (st.length >= 0 && st.win_end >= st.length) || (st.dash && st.seg_next >= len(st.seg_urls)) || window_full(st)) {
+			if temp_on {
+				vmem.arena_destroy(&temp)
+				temp_on = false
+			}
+			for !st.stop && (!st.active || st.failed || (st.length >= 0 && st.win_end >= st.length) || (st.dash && st.seg_next >= len(st.seg_urls)) || window_full(st)) {
+				if !st.active && h != nil {
+					break
+				}
+				sync.cond_wait(&st.cond, &st.mutex)
+			}
+			if !st.stop && !st.active && h != nil {
+				sync.unlock(&st.mutex)
+				curl.easy_cleanup(h)
+				h = nil
+				continue
+			}
 		}
 		if st.stop {
 			sync.unlock(&st.mutex)
 			break
+		}
+		if !temp_on && vmem.arena_init_growing(&temp, 64 << 10) == nil {
+			temp_on = true
+		}
+		if temp_on {
+			context.temp_allocator = vmem.arena_allocator(&temp)
 		}
 		gen := st.gen
 		if gen != last_gen {
@@ -337,6 +365,10 @@ fetch_main :: proc "c" (arg: rawptr) -> rawptr {
 		}
 		sync.unlock(&st.mutex)
 
+		if h == nil {
+			sync.once_do(&curl_once, proc() {curl.global_init(curl.GLOBAL_DEFAULT)})
+			h = curl.easy_init()
+		}
 		t := Transfer {
 			st     = st,
 			gen    = gen,
@@ -398,8 +430,12 @@ fetch_main :: proc "c" (arg: rawptr) -> rawptr {
 		}
 		sync.unlock(&st.mutex)
 	}
-	curl.easy_cleanup(h)
-	runtime.default_temp_allocator_destroy(&runtime.global_default_temp_allocator_data)
+	if h != nil {
+		curl.easy_cleanup(h)
+	}
+	if temp_on {
+		vmem.arena_destroy(&temp)
+	}
 	return nil
 }
 
@@ -472,9 +508,11 @@ header_callback :: proc "c" (buffer: [^]byte, size: c.size_t, nitems: c.size_t, 
 	t := (^Transfer)(userdata)
 	line := strings.trim_space(string(buffer[:n]))
 	if strings.has_prefix(line, "HTTP/") {
-		parts := strings.fields(line, context.temp_allocator)
-		if len(parts) >= 2 {
-			t.status, _ = strconv.parse_int(parts[1])
+		if sp := strings.index_byte(line, ' '); sp >= 0 {
+			rest := strings.trim_left_space(line[sp + 1:])
+			end := strings.index_byte(rest, ' ')
+			code := rest[:end] if end >= 0 else rest
+			t.status, _ = strconv.parse_int(code)
 		}
 		return c.size_t(n)
 	}

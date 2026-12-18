@@ -3,6 +3,7 @@ package text
 import "base:runtime"
 import "core:c"
 import "core:c/libc"
+import vmem "core:mem/virtual"
 import "core:sync"
 
 import "../../third_party/kbts"
@@ -20,10 +21,6 @@ import "../sys"
 LOAD_QUEUE :: 256
 LOAD_RESULTS :: 16
 
-// Characters whose fallbacks init loads straight away: CJK, kana, Hangul,
-// Arabic, Hebrew and emoji.
-PREWARM := [?]rune{0x4e00, 0x3042, 0xac00, 0x0627, 0x05d0, 0x1f600}
-
 Load_Request :: struct {
 	font:      Font,
 	codepoint: rune, // find a fallback for font that has this
@@ -40,8 +37,14 @@ Load_Result :: struct {
 
 @(private)
 Known_Face :: struct {
-	name: u64,
-	kb:   kbts.font,
+	name:         u64,
+	file_key:     u64, // hash of the file path for single-face files, so variable instances share kb and file
+	kb:           kbts.font,
+	file:         []byte,
+	trak:         []byte,
+	units_per_em: f32,
+	ascent:       f32,
+	descent:      f32,
 }
 
 Loader :: struct {
@@ -91,9 +94,13 @@ loader_stop :: proc(l: ^Loader) {
 	l.running = false
 }
 
-// load_request queues a request. False if the queue is full.
+// load_request queues a request, starting the loader thread on the first
+// request. False if the queue is full.
 @(private)
 load_request :: proc(l: ^Loader, req: Load_Request) -> bool {
+	if !l.running {
+		loader_start(l)
+	}
 	sync.mutex_lock(&l.mutex)
 	defer sync.mutex_unlock(&l.mutex)
 	if l.request_count == LOAD_QUEUE {
@@ -131,11 +138,21 @@ loading :: proc(t: ^State) -> bool {
 @(private)
 loader_main :: proc "c" (arg: rawptr) -> rawptr {
 	context = runtime.default_context()
+	// A small growing arena in place of the 4 MB default temp allocator,
+	// destroyed whenever the queue drains so idle sessions keep no scratch.
+	temp: vmem.Arena
+	temp_on := false
 	l := (^Loader)(arg)
 	for {
 		sync.mutex_lock(&l.mutex)
-		for !l.stop && (l.request_count == 0 || l.result_count == LOAD_RESULTS) {
-			sync.cond_wait(&l.cond, &l.mutex)
+		if !l.stop && (l.request_count == 0 || l.result_count == LOAD_RESULTS) {
+			if temp_on {
+				vmem.arena_destroy(&temp)
+				temp_on = false
+			}
+			for !l.stop && (l.request_count == 0 || l.result_count == LOAD_RESULTS) {
+				sync.cond_wait(&l.cond, &l.mutex)
+			}
 		}
 		if l.stop {
 			sync.mutex_unlock(&l.mutex)
@@ -147,6 +164,12 @@ loader_main :: proc "c" (arg: rawptr) -> rawptr {
 		l.busy = true
 		sync.mutex_unlock(&l.mutex)
 
+		if !temp_on && vmem.arena_init_growing(&temp, 64 << 10) == nil {
+			temp_on = true
+		}
+		if temp_on {
+			context.temp_allocator = vmem.arena_allocator(&temp)
+		}
 		result := load(l, req)
 		free_all(context.temp_allocator)
 
@@ -159,7 +182,9 @@ loader_main :: proc "c" (arg: rawptr) -> rawptr {
 			l.wake()
 		}
 	}
-	runtime.default_temp_allocator_destroy(&runtime.global_default_temp_allocator_data)
+	if temp_on {
+		vmem.arena_destroy(&temp)
+	}
 	return nil
 }
 
@@ -197,7 +222,8 @@ load_face :: proc(face: ^Face, ct: Font_Ref, data: []byte, index: int, mapped: b
 }
 
 // load_kb_font parses a font into kb_text_shape, placing its blob in
-// malloc'd memory, which the face owns.
+// malloc'd memory, which the face owns. Scratch comes from its own mapping
+// so large transient buffers don't fragment the heap next to permanent blobs.
 @(private)
 load_kb_font :: proc(f: ^kbts.font, data: []byte, index: int) -> (blob: rawptr, ok: bool) {
 	state: kbts.load_font_state
@@ -206,10 +232,16 @@ load_kb_font :: proc(f: ^kbts.font, data: []byte, index: int) -> (blob: rawptr, 
 		return nil, err == .NONE
 	}
 	// PlaceBlob fails on a null buffer even when it needs no bytes.
-	scratch := libc.malloc(uint(max(scratch_size, 1)))
-	defer libc.free(scratch)
+	scratch_bytes, verr := vmem.reserve_and_commit(uint(max(scratch_size, 1)))
+	if verr != nil {
+		return nil, false
+	}
+	defer vmem.release(raw_data(scratch_bytes), len(scratch_bytes))
 	blob = libc.malloc(uint(max(out_size, 1)))
-	if kbts.PlaceBlob(f, &state, scratch, blob) != .NONE {
+	if blob == nil {
+		return nil, false
+	}
+	if kbts.PlaceBlob(f, &state, raw_data(scratch_bytes), blob) != .NONE {
 		libc.free(blob)
 		return nil, false
 	}

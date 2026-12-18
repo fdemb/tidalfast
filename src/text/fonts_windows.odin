@@ -517,7 +517,7 @@ known_or_load :: proc(l: ^Loader, ff: ^IDWriteFontFace, need: rune, res: ^Load_R
 	face.name = name
 	face.file_name = name
 	warm_face(l, &face, need)
-	l.known[l.known_count] = {name, face.kb}
+	l.known[l.known_count] = {name = name, kb = face.kb}
 	l.known_count += 1
 	res.found = name
 	res.face = face

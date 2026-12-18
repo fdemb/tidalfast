@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
+import vmem "core:mem/virtual"
 import "core:strings"
 
 @(private)
@@ -11,21 +12,35 @@ Allocator :: mem.Allocator
 @(private)
 JSON_Object :: json.Object
 
+@(private)
+Scratch :: struct {
+	vtemp: vmem.Arena_Temp,
+	rtemp: runtime.Arena_Temp,
+}
+
 // scratch_begin opens a temp-allocator region that is released when the
 // calling proc returns. Skipped when the caller asked for results in temp
-// memory.
+// memory. Supports both virtual.Arena and Odin's default temp allocator.
 @(private, deferred_out = scratch_end)
-scratch_begin :: proc(allocator: mem.Allocator, loc := #caller_location) -> runtime.Arena_Temp {
+scratch_begin :: proc(allocator: mem.Allocator, loc := #caller_location) -> Scratch {
 	if allocator == context.temp_allocator {
 		return {}
 	}
-	return runtime.default_temp_allocator_temp_begin(loc)
+	if context.temp_allocator.procedure == vmem.arena_allocator_proc {
+		return {vtemp = vmem.arena_temp_begin((^vmem.Arena)(context.temp_allocator.data))}
+	}
+	if context.temp_allocator.procedure == runtime.default_temp_allocator_proc {
+		return {rtemp = runtime.default_temp_allocator_temp_begin(loc)}
+	}
+	return {}
 }
 
 @(private)
-scratch_end :: proc(temp: runtime.Arena_Temp) {
-	if temp.arena != nil {
-		runtime.default_temp_allocator_temp_end(temp)
+scratch_end :: proc(s: Scratch) {
+	if s.vtemp.arena != nil {
+		vmem.arena_temp_end(s.vtemp)
+	} else if s.rtemp.arena != nil {
+		runtime.default_temp_allocator_temp_end(s.rtemp)
 	}
 }
 

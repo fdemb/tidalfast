@@ -15,16 +15,24 @@ import "core:time"
 
 import "../platform"
 import "../render"
+import "../sys"
 import "../text"
+import "../tidal"
 import "../ui"
 
 CLEAR_COLOR :: render.Color{0.063, 0.063, 0.063, 1}
 
 FRAME_HISTORY :: 120
+FRAME_KEEP :: 128 << 10 // frame_arena bytes kept dirty between frames
 
 State :: struct {
-	arena:        mem.Arena, // the rest of the persistent block
-	frame_arena:  mem.Arena, // reset at the start of every frame
+	arena:                mem.Arena, // the rest of the persistent block
+	frame_arena:          mem.Arena, // reset at the start and end of every frame
+	frame_reclaimed_from: int, // [from, to) in frame_arena.data is given back to the OS
+	frame_reclaimed_to:   int,
+	heap_dirty:           bool, // trim malloc magazines and idle curl handles once idle
+	heap_trim_at:         f64,
+	heap_faces_seen:      int,
 	renderer:     render.Renderer,
 	gpu_resets:   u32, // the renderer's device_resets the textures were made for
 	text:         text.State,
@@ -113,7 +121,7 @@ app_frame :: proc "c" (m: ^platform.Memory, shell: ^platform.Shell, input: ^plat
 	context = runtime.default_context()
 	s := (^State)(m.persistent)
 	context = app_context(s)
-	free_all(context.temp_allocator)
+	frame_arena_reset(s)
 
 	begin := time.tick_now()
 	result: platform.Frame_Result
@@ -143,6 +151,7 @@ app_frame :: proc "c" (m: ^platform.Memory, shell: ^platform.Shell, input: ^plat
 		shell.request_redraw()
 		result.animating = true
 	}
+	frame_arena_reset(s)
 	return result
 }
 
@@ -164,8 +173,54 @@ app_context :: proc(s: ^State) -> runtime.Context {
 	c := runtime.default_context()
 	c.logger = app_logger()
 	c.allocator = {closed_allocator_proc, nil}
-	c.temp_allocator = mem.arena_allocator(&s.frame_arena)
+	c.temp_allocator = {frame_allocator_proc, s}
 	return c
+}
+
+// frame_allocator_proc wraps s.frame_arena and takes back previously
+// reclaimed tail pages on demand if a frame allocates into them.
+frame_allocator_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	s := (^State)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if s.frame_reclaimed_from < s.frame_reclaimed_to {
+			need := s.frame_arena.offset + size + alignment
+			if need > s.frame_reclaimed_from {
+				page := sys.page_size()
+				from := s.frame_reclaimed_from
+				to := min(mem.align_forward_int(need, page), s.frame_reclaimed_to)
+				if to > from {
+					pages_take_back(&s.frame_arena.data[from], uint(to - from))
+					s.frame_reclaimed_from = to
+				}
+			}
+		}
+	}
+	return mem.arena_allocator_proc(&s.frame_arena, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// frame_arena_reset empties s.frame_arena and gives back any dirty pages
+// past FRAME_KEEP so a single spike doesn't stick to the footprint.
+frame_arena_reset :: proc(s: ^State) {
+	used := max(s.frame_arena.offset, s.frame_arena.peak_used)
+	free_all(mem.arena_allocator(&s.frame_arena))
+	s.frame_arena.peak_used = 0
+	if len(s.frame_arena.data) <= FRAME_KEEP {
+		return
+	}
+	page := sys.page_size()
+	keep := mem.align_forward_int(FRAME_KEEP, page)
+	high := max(mem.align_forward_int(used, page), s.frame_reclaimed_from)
+	if high > keep {
+		end := min(high, len(s.frame_arena.data))
+		if start, size := temp_tail(uintptr(raw_data(s.frame_arena.data)), uint(end), FRAME_KEEP, uint(page)); size > 0 {
+			if pages_give_back(start, size) {
+				from := int(uintptr(start) - uintptr(raw_data(s.frame_arena.data)))
+				s.frame_reclaimed_from = from
+				s.frame_reclaimed_to = max(s.frame_reclaimed_to, from + int(size))
+			}
+		}
+	}
 }
 
 persistent_allocator :: proc(s: ^State) -> runtime.Allocator {
@@ -280,6 +335,7 @@ start :: proc(s: ^State, shell: ^platform.Shell) {
 		s.bench.ui = true
 	}
 	dev_start(s)
+	s.heap_dirty = true
 	log.info("app: started")
 	measure_mark(s, .Init)
 }
@@ -370,7 +426,29 @@ update_and_draw :: proc(s: ^State, input: ^platform.Frame_Input, shell: ^platfor
 		}
 		s.last_stats = r.stats
 	}
-	return frame_result(r, animating || acted || s.dev.sliding || s.text.needs_redraw, ui.wake_after(&s.ui))
+	if s.text.face_count != s.heap_faces_seen {
+		s.heap_faces_seen = s.text.face_count
+		s.heap_dirty = true
+		s.heap_trim_at = input.time + 0.8
+	}
+	want_anim := animating || acted || s.dev.sliding || s.text.needs_redraw
+	wake := ui.wake_after(&s.ui)
+	if s.heap_dirty && !want_anim {
+		if s.heap_trim_at == 0 {
+			s.heap_trim_at = input.time + 0.8
+		}
+		if input.time >= s.heap_trim_at {
+			tidal.session_trim_http(s.data.session)
+			heap_trim()
+			s.heap_dirty = false
+		} else {
+			left := f32(s.heap_trim_at - input.time)
+			if wake <= 0 || left < wake {
+				wake = left
+			}
+		}
+	}
+	return frame_result(r, want_anim, wake)
 }
 
 // frame_result is what the shell is told after a frame. While the renderer

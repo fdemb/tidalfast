@@ -136,6 +136,7 @@ Gpu :: struct {
 	blur_up:          vk.Pipeline, // and its doubling pass
 	scene:            Blur_Image,
 	levels:           [MAX_BLUR_LEVELS]Blur_Image,
+	level_count:      int,
 	level_size:       [MAX_BLUR_LEVELS + 1][2]int, // the scene's, then the levels
 	region_size:      [2]int, // in the drawable's pixels
 	blurred_hash:     u64, // Backdrop_Pass.hash of what levels[0] holds, 0 for nothing
@@ -1374,6 +1375,8 @@ end_frame :: proc(r: ^Renderer) {
 		if set != 0 {
 			blurred = set
 		}
+	} else if g.scene.image != 0 {
+		backdrop_release(g)
 	}
 	clear := clear_value(r)
 	pass := vk.RenderPassBeginInfo {
@@ -1501,7 +1504,7 @@ encode_backdrop :: proc(r: ^Renderer, cmd: vk.CommandBuffer, f: ^Gpu_Frame) -> (
 	g := &r.gpu
 	bd := r.backdrop
 	w, h := int(bd.region.z - bd.region.x), int(bd.region.w - bd.region.y)
-	if g.scene_pipeline == 0 || g.blur_down == 0 || g.blur_up == 0 || !backdrop_textures(r, w, h) {
+	if g.scene_pipeline == 0 || g.blur_down == 0 || g.blur_up == 0 || !backdrop_textures(r, w, h, bd.levels - 1) {
 		return 0, 0
 	}
 	if bd.hash == g.blurred_hash {
@@ -1564,16 +1567,8 @@ blur_pass :: proc(r: ^Renderer, cmd: vk.CommandBuffer, f: ^Gpu_Frame, pipeline: 
 	vk.CmdEndRenderPass(cmd)
 }
 
-// backdrop_textures makes the scene image for a region w by h pixels and
-// the levels under it, unless they're that size already.
 @(private)
-backdrop_textures :: proc(r: ^Renderer, w, h: int) -> bool {
-	g := &r.gpu
-	if g.scene.image != 0 && g.region_size == {w, h} {
-		return true
-	}
-	// Frames in flight may still sample the old ones. This happens when the
-	// window or the bar changes size, not frame to frame.
+backdrop_release :: proc(g: ^Gpu) {
 	if g.scene.image != 0 {
 		vk.DeviceWaitIdle(g.device)
 	}
@@ -1581,17 +1576,32 @@ backdrop_textures :: proc(r: ^Renderer, w, h: int) -> bool {
 	for &l in g.levels {
 		free_blur_image(g, &l)
 	}
+	g.level_count = 0
 	g.region_size = {}
 	g.blurred_hash = 0
+}
+
+// backdrop_textures makes the scene image for a region w by h pixels and
+// the needed levels under it, unless they're already ready.
+@(private)
+backdrop_textures :: proc(r: ^Renderer, w, h, needed: int) -> bool {
+	g := &r.gpu
+	if g.scene.image != 0 && g.region_size == {w, h} && g.level_count >= needed {
+		return true
+	}
+	// Frames in flight may still sample the old ones. This happens when the
+	// window or the bar changes size, not frame to frame.
+	backdrop_release(g)
 	g.level_size[0] = {max((w + 1) / 2, 1), max((h + 1) / 2, 1)}
 	ok := make_blur_image(g, &g.scene, g.format, g.scene_pass, g.level_size[0])
-	for i in 0 ..< MAX_BLUR_LEVELS {
+	for i in 0 ..< needed {
 		size := g.level_size[i]
 		g.level_size[i + 1] = {max((size.x + 1) / 2, 1), max((size.y + 1) / 2, 1)}
 		ok &&= make_blur_image(g, &g.levels[i], .R16G16B16A16_SFLOAT, g.blur_pass, g.level_size[i + 1])
 	}
 	if ok {
 		g.region_size = {w, h}
+		g.level_count = needed
 	} else {
 		log.error("render: can't make the backdrop's images")
 	}

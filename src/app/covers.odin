@@ -178,9 +178,24 @@ cover_result :: proc(s: ^State, res: ^Result, p: Cover_Job, now: f64) {
 		return
 	}
 	r := &s.renderer
+	want_w, want_h := cover.page_size(page)
 	if page.texture == 0 {
-		_, side := cover.page_layout(int(page.px))
-		page.texture = render.texture_create(r, side, side, .RGBA8)
+		page.texture = render.texture_create(r, want_w, want_h, .RGBA8)
+	} else if cur := render.texture_size(r, page.texture); cur.x < want_w || cur.y < want_h {
+		if t := render.texture_create(r, want_w, want_h, .RGBA8); t != 0 {
+			render.texture_copy(r, page.texture, t, cur.x, cur.y)
+			render.texture_destroy(r, page.texture)
+			page.texture = t
+		} else {
+			cover.remove(&d.covers, e)
+			cover.set_failed(&d.covers, key, now)
+			return
+		}
+	}
+	if page.texture == 0 {
+		cover.remove(&d.covers, e)
+		cover.set_failed(&d.covers, key, now)
+		return
 	}
 	src := cover.src(&d.covers, e)
 	render.texture_update(r, page.texture, img.pixels, int(src.x), int(src.y), img.w, img.h, converted = true)

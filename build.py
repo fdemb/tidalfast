@@ -225,7 +225,12 @@ def main(argv):
 	commit = try_output("git", "rev-parse", "HEAD")
 	if commit and subprocess.run(["git", "diff", "--quiet", "HEAD"], stderr=subprocess.DEVNULL).returncode != 0:
 		commit += "-dirty"
-	b.app_flags = [f"-define:TIDALFAST_COMMIT={commit or 'unknown'}"]
+	# core:os keeps per-thread temp arenas sized to DEFAULT_TEMP_ALLOCATOR_BACKING_SIZE
+	# (4 MB by default); 64 KB still grows on demand without reserving 4 MB per thread.
+	b.app_flags = [
+		f"-define:TIDALFAST_COMMIT={commit or 'unknown'}",
+		"-define:DEFAULT_TEMP_ALLOCATOR_BACKING_SIZE=65536",
+	]
 
 	# A tag v1.2.3 gives 1.2.3, and v1.2.3-beta 1.2.3-beta. Info.plist and the
 	# Windows resource want only numbers, so they get version_numbers, 1.2.3.

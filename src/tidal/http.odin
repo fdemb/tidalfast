@@ -227,11 +227,39 @@ curl_acquire :: proc(s: ^Session) -> ^curl.CURL {
 	return curl.easy_init()
 }
 
+MAX_CURL_POOL :: 4
+
 @(private = "file")
 curl_release :: proc(s: ^Session, h: ^curl.CURL) {
 	curl.easy_reset(h)
-	sync.guard(&s.curl_mutex)
-	append(&s.curl_pool, h)
+	sync.mutex_lock(&s.curl_mutex)
+	keep := len(s.curl_pool) < MAX_CURL_POOL
+	if keep {
+		append(&s.curl_pool, h)
+	}
+	sync.mutex_unlock(&s.curl_mutex)
+	if !keep {
+		curl.easy_cleanup(h)
+	}
+}
+
+// session_trim_http closes idle pooled curl handles past one warm handle,
+// freeing their TLS and HTTP/2 buffers once network bursts settle.
+session_trim_http :: proc(s: ^Session) {
+	if s == nil {
+		return
+	}
+	extra: [MAX_CURL_POOL]^curl.CURL
+	n := 0
+	sync.mutex_lock(&s.curl_mutex)
+	for len(s.curl_pool) > 1 && n < len(extra) {
+		extra[n] = pop(&s.curl_pool)
+		n += 1
+	}
+	sync.mutex_unlock(&s.curl_mutex)
+	for h in extra[:n] {
+		curl.easy_cleanup(h)
+	}
 }
 
 @(private)

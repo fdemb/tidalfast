@@ -15,6 +15,7 @@ package app
 
 import "base:runtime"
 import "core:log"
+import "core:mem"
 import "core:os"
 import "core:terminal"
 
@@ -30,6 +31,12 @@ log_options: log.Options
 @(init, private = "file")
 log_init :: proc "contextless" () {
 	context = runtime.default_context()
+	// Avoid touching Odin's 4 MB default temp allocator on the main thread,
+	// which app_context replaces with the frame arena anyway.
+	buf: [4096]u8
+	scratch: mem.Arena
+	mem.arena_init(&scratch, buf[:])
+	context.temp_allocator = mem.arena_allocator(&scratch)
 	log_data.file_handle = os.stderr
 	to_file := log_to_file(&log_data)
 	log_level = .Debug if os.get_env("TIDALFAST_LOG_HTTP", context.temp_allocator) != "" else .Info

@@ -210,17 +210,19 @@ breakdown_collect :: proc(s: ^State, b: ^Breakdown) {
 	breakdown_add(b, .Api, HEAP_POOL, "liked and followed ids", ids)
 	scratch := 0
 	for &t in d.worker_temps {
-		if at := sync.atomic_load(&t.base); at != 0 {
-			scratch += pages_counted(rawptr(at), int(sync.atomic_load(&t.size)))
+		sync.mutex_lock(&t.mutex)
+		if t.arena != nil {
+			scratch += arena_counted(t.arena)
 		}
+		sync.mutex_unlock(&t.mutex)
 	}
-	breakdown_add(b, .Api, HEAP_POOL, "worker scratch", scratch)
+	breakdown_add(b, .Api, .Anon, "worker scratch", scratch)
 	breakdown_add(b, .Api, .Anon, "data state", data - covers + span[.Data])
 
 	// playback
 	if p := s.playback.player; p != nil {
 		pm := audio.memory(p)
-		breakdown_add(b, .Playback, .Anon, "player", arena_counted(pm.arena))
+		breakdown_add(b, .Playback, .Anon, "player", arena_counted(pm.arena) + pages_counted(raw_data(pm.pcm), len(pm.pcm)))
 		windows, tracks := 0, 0
 		for i in 0 ..< len(pm.tracks) {
 			windows += pages_counted(raw_data(pm.windows[i]), len(pm.windows[i]))

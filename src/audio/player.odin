@@ -56,7 +56,7 @@ import drflac "../../third_party/dr_flac"
 
 import "../sys"
 
-RING_FRAMES :: 1 << 17 // about 3 s at 44.1 kHz
+RING_FRAMES :: 1 << 16 // about 1.5 s at 44.1 kHz
 CHUNK :: 4096 // frames decoded per step
 CAPTURE_FRAMES :: 1 << 19 // about 12 s at 44.1 kHz
 TICK :: 250 * time.Millisecond // how often a playing player wakes the UI
@@ -242,7 +242,6 @@ Dash_Demux :: struct {
 	after_init:  bool, // the stream is right after the init segment, at the first media segment
 	target:      i64, // the sample the decoder was opened for
 	synced:      bool, // the first fragment's tfdt has set next_sample
-	box:         []u8, // MP4_MAX_BOX bytes for a moof being read
 }
 
 @(private)
@@ -311,6 +310,8 @@ Player :: struct {
 
 	// The ring and the marks, shared with the callback.
 	pcm:             Pcm_Ring,
+	pcm_raw:         []u8, // own mapping so idle stops can give its pages back
+	pcm_released:    bool,
 	pcm_data:        []f32, // room for MAX_CHANNELS
 	marks:           Mark_Queue,
 	capture:         Pcm_Ring,
@@ -356,7 +357,12 @@ create :: proc(wake_ui: proc "c" (), volume: f32, capture_path := "", window := 
 	// Pages nobody writes cost nothing, so these are as big as they can need.
 	p.scratch = make([]f32, CHUNK * MAX_CHANNELS, a)
 	p.hal_scratch = make([]f32, HAL_MAX_FRAMES * MAX_CHANNELS, a)
-	p.pcm_data = make([]f32, RING_FRAMES * MAX_CHANNELS, a)
+	pcm_bytes := uint(RING_FRAMES * MAX_CHANNELS * size_of(f32))
+	pcm_raw, pcm_err := vmem.reserve_and_commit(pcm_bytes)
+	assert(pcm_err == nil, "audio: no memory for the PCM ring")
+	p.pcm_raw = pcm_raw
+	p.pcm_released = true
+	p.pcm_data = slice.reinterpret([]f32, pcm_raw)
 	p.watch = new(Device_Watch, runtime.heap_allocator())
 	if capture_path != "" {
 		if f, err := os.open(capture_path, {.Write, .Create, .Trunc}, os.Permissions_Default_File); err == nil {
@@ -368,10 +374,7 @@ create :: proc(wake_ui: proc "c" (), volume: f32, capture_path := "", window := 
 	}
 	for &sl in p.slots {
 		sl.player = p
-		terr := vmem.arena_init_growing(&sl.track)
-		assert(terr == nil, "audio: no memory for a track")
 		sl.dash.samples = slice.into_dynamic(make([]Mp4_Sample, MP4_MAX_SAMPLES, a))
-		sl.dash.box = make([]u8, MP4_MAX_BOX, a)
 		stream_init(&sl.stream, &p.watch.wake, max(window, 64 << 10))
 	}
 	if sys.thread_start(&p.thread, decode_main, p) {
@@ -399,7 +402,10 @@ destroy :: proc(p: ^Player) {
 	for &sl in p.slots {
 		slot_close(&sl)
 		stream_destroy(&sl.stream)
-		vmem.arena_destroy(&sl.track)
+		track_arena_clear(&sl.track)
+	}
+	if p.pcm_raw != nil {
+		vmem.release(raw_data(p.pcm_raw), uint(len(p.pcm_raw)))
 	}
 	commands_free(&p.cmd)
 	source_free(&p.pending_next)
@@ -414,12 +420,13 @@ destroy :: proc(p: ^Player) {
 // window. The arenas' mutexes guard their blocks against the decode thread.
 Memory :: struct {
 	arena:   ^vmem.Arena,
+	pcm:     []u8,
 	tracks:  [2]^vmem.Arena,
 	windows: [2][]u8,
 }
 
 memory :: proc(p: ^Player) -> Memory {
-	m := Memory{arena = &p.arena}
+	m := Memory{arena = &p.arena, pcm = p.pcm_raw}
 	for &sl, i in p.slots {
 		m.tracks[i] = &sl.track
 		m.windows[i] = sl.stream.buf
@@ -654,12 +661,20 @@ decode_main :: proc "c" (arg: rawptr) -> rawptr {
 	context = runtime.default_context()
 	p := (^Player)(arg)
 	context.logger = p.logger
+	temp: vmem.Arena
+	temp_on := false
 	// The default output is watched from this thread, which is also the one
 	// that opens the device.
 	if !p.null_output {
 		watch_default_output(p.watch)
 	}
 	for {
+		if !temp_on && vmem.arena_init_growing(&temp, 128 << 10) == nil {
+			temp_on = true
+		}
+		if temp_on {
+			context.temp_allocator = vmem.arena_allocator(&temp)
+		}
 		if run_commands(p, .All) == .Quit {
 			break
 		}
@@ -685,6 +700,13 @@ decode_main :: proc "c" (arg: rawptr) -> rawptr {
 			}
 			wake_wait_for(&p.watch.wake, wait)
 		} else {
+			if !p.pcm_released && ring_buffered(&p.pcm) == 0 && pages_release(p.pcm_raw) {
+				p.pcm_released = true
+			}
+			if temp_on {
+				vmem.arena_destroy(&temp)
+				temp_on = false
+			}
 			wake_wait(&p.watch.wake)
 		}
 	}
@@ -694,7 +716,9 @@ decode_main :: proc "c" (arg: rawptr) -> rawptr {
 		unwatch_default_output(p.watch)
 	}
 	capture_close(p)
-	runtime.default_temp_allocator_destroy(&runtime.global_default_temp_allocator_data)
+	if temp_on {
+		vmem.arena_destroy(&temp)
+	}
 	return nil
 }
 
@@ -813,8 +837,29 @@ do_play :: proc(p: ^Player, src: Source, at: i64, paused: bool) {
 	p.st.total = 0
 	p.st_serial = src.serial
 	sync.unlock(&p.status_mutex)
-	update_device(p)
+	if src.serial == 0 {
+		device_close(p, restore = true)
+	} else {
+		update_device(p)
+	}
 	p.wake_ui()
+}
+
+// track_arena_clear frees a slot's track arena blocks while holding its mutex
+// so memory breakdowns reading it concurrently never see unmapped blocks.
+@(private = "file")
+track_arena_clear :: proc(a: ^vmem.Arena) {
+	sync.mutex_lock(&a.mutex)
+	blocks := a.curr_block
+	a.curr_block = nil
+	a.total_used = 0
+	a.total_reserved = 0
+	a.temp_count = 0
+	sync.mutex_unlock(&a.mutex)
+	if blocks != nil {
+		tmp := vmem.Arena{kind = .Growing, curr_block = blocks}
+		vmem.arena_destroy(&tmp)
+	}
 }
 
 // slot_assign gives sl a new source, or none, and starts its download.
@@ -823,7 +868,14 @@ slot_assign :: proc(sl: ^Slot, src: Source) {
 	slot_close(sl)
 	// The stream lets go of the old track's URLs before they go.
 	stream_clear(&sl.stream)
-	vmem.arena_free_all(&sl.track)
+	if src.kind == .None {
+		track_arena_clear(&sl.track)
+	} else if sl.track.curr_block == nil {
+		terr := vmem.arena_init_growing(&sl.track, 64 << 10)
+		assert(terr == nil, "audio: no memory for a track")
+	} else {
+		vmem.arena_free_all(&sl.track)
+	}
 	sl.source = src
 	sl.source.url = ""
 	sl.source.segments = nil
@@ -1443,7 +1495,7 @@ demux_read :: proc(p: ^Player, sl: ^Slot, dst: []u8) -> (n: int, res: Read_Resul
 				slot_fail(p, sl, 0, "a moof box is too big")
 				return n, .Failed
 			}
-			moof := dm.box[:size]
+			moof := make([]u8, size, context.temp_allocator)
 			got, rr := stream_read(st, dm.pos, moof, wait_for_bytes, p)
 			if rr != .Ok {
 				return n, rr
@@ -1799,6 +1851,10 @@ decode_chunk :: proc(p: ^Player, sl: ^Slot) {
 		for &v in out {
 			v *= sl.source.gain
 		}
+	}
+	if p.pcm_released {
+		pages_reuse(p.pcm_raw)
+		p.pcm_released = false
 	}
 	ring_write(&p.pcm, out)
 	sl.next_sample += i64(frames)

@@ -25,7 +25,7 @@ import "../sys"
 import "../tidal"
 import "../ui"
 
-COVER_BUDGET :: 8 << 20 // cover page bytes: a few screens of covers, see cover.place
+COVER_BUDGET :: 4 << 20 // cover page bytes: several screens of covers, see cover.place
 UPLOAD_BUDGET :: 2 * time.Millisecond // cover uploads per frame
 
 Account :: enum u8 {
@@ -529,6 +529,8 @@ data_update :: proc(s: ^State, now: f64) {
 		}
 		handle_result(s, &res, now)
 		result_free(&res)
+		s.heap_dirty = true
+		s.heap_trim_at = now + 0.8
 		ui.data_changed()
 	}
 	if queued, _ := jobs.pending(&d.results); queued > 0 {

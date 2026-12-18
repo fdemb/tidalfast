@@ -164,6 +164,7 @@ Gpu :: struct {
 	// region's size and kept until it changes.
 	scene:           Blur_Image,
 	levels:          [MAX_BLUR_LEVELS]Blur_Image,
+	level_count:     int,
 	level_size:      [MAX_BLUR_LEVELS + 1][2]int,
 	region_size:     [2]int,
 	blurred_hash:    u64,
@@ -925,12 +926,7 @@ park :: proc(r: ^Renderer) {
 		return
 	}
 	g.parked = true
-	free_blur_image(&g.scene, g)
-	for &l in g.levels {
-		free_blur_image(&l, g)
-	}
-	g.region_size = {}
-	g.blurred_hash = 0
+	backdrop_release(g)
 	if g.swapchain != nil {
 		if hr := make_swapchain(r, {1, 1}); hr < 0 && lose(r, hr) {
 			return
@@ -1002,6 +998,8 @@ end_frame :: proc(r: ^Renderer) {
 		if srv != nil {
 			blurred = srv
 		}
+	} else if g.scene.texture != nil {
+		backdrop_release(g)
 	}
 	g.ctx->OMSetRenderTargets(1, &g.target, nil)
 	clear := clear_color(r)
@@ -1118,7 +1116,7 @@ encode_backdrop :: proc(r: ^Renderer) -> (blurred: ^d3d.IShaderResourceView, dra
 	g := &r.gpu
 	bd := r.backdrop
 	w, h := int(bd.region.z - bd.region.x), int(bd.region.w - bd.region.y)
-	if !backdrop_textures(r, w, h) {
+	if !backdrop_textures(r, w, h, bd.levels - 1) {
 		return nil, 0
 	}
 	if bd.hash == g.blurred_hash {
@@ -1173,29 +1171,36 @@ blur_pass :: proc(g: ^Gpu, shader: ^d3d.IPixelShader, src, dst: Blur_Image, src_
 	ctx->Draw(3, 0)
 }
 
-// backdrop_textures makes the scene texture for a region w by h pixels and
-// the levels under it, unless they're that size already.
 @(private)
-backdrop_textures :: proc(r: ^Renderer, w, h: int) -> bool {
-	g := &r.gpu
-	if g.scene.texture != nil && g.region_size == {w, h} {
-		return true
-	}
+backdrop_release :: proc(g: ^Gpu) {
 	free_blur_image(&g.scene, g)
 	for &l in g.levels {
 		free_blur_image(&l, g)
 	}
+	g.level_count = 0
 	g.region_size = {}
 	g.blurred_hash = 0
+}
+
+// backdrop_textures makes the scene texture for a region w by h pixels and
+// the needed levels under it, unless they're already ready.
+@(private)
+backdrop_textures :: proc(r: ^Renderer, w, h, needed: int) -> bool {
+	g := &r.gpu
+	if g.scene.texture != nil && g.region_size == {w, h} && g.level_count >= needed {
+		return true
+	}
+	backdrop_release(g)
 	g.level_size[0] = {max((w + 1) / 2, 1), max((h + 1) / 2, 1)}
 	ok := make_blur_image(g, &g.scene, .B8G8R8A8_UNORM_SRGB, 4, g.level_size[0])
-	for i in 0 ..< MAX_BLUR_LEVELS {
+	for i in 0 ..< needed {
 		size := g.level_size[i]
 		g.level_size[i + 1] = {max((size.x + 1) / 2, 1), max((size.y + 1) / 2, 1)}
 		ok &&= make_blur_image(g, &g.levels[i], .R16G16B16A16_FLOAT, 8, g.level_size[i + 1])
 	}
 	if ok {
 		g.region_size = {w, h}
+		g.level_count = needed
 	} else {
 		log.error("render: can't make the backdrop's textures")
 	}
