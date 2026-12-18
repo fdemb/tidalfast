@@ -13,7 +13,7 @@ coretext_glyphs :: proc(state: ^text.State, face: u8, size: f32, str: string) ->
 	advances = make(map[int]f32, context.temp_allocator)
 	font := text.CTFontCreateCopyWithAttributes(state.faces[face].ct, text.CGFloat(size), nil, nil)
 	defer text.cf_release(font)
-	cf := text.CFStringCreateWithBytes(nil, raw_data(str), len(str), text.CF_STRING_ENCODING_UTF8, false)
+	cf := text.cf_string_create(transmute([]u8)str, text.CF_STRING_ENCODING_UTF8)
 	defer text.cf_release(cf)
 	keys := [1]rawptr{text.kCTFontAttributeName}
 	values := [1]rawptr{font}
@@ -103,7 +103,7 @@ test_variable_widths_match_coretext :: proc(t: ^testing.T) {
 coretext_width :: proc(state: ^text.State, face: u8, size: f32, str: string) -> f32 {
 	font := text.CTFontCreateCopyWithAttributes(state.faces[face].ct, text.CGFloat(size), nil, nil)
 	defer text.cf_release(font)
-	cf := text.CFStringCreateWithBytes(nil, raw_data(str), len(str), text.CF_STRING_ENCODING_UTF8, false)
+	cf := text.cf_string_create(transmute([]u8)str, text.CF_STRING_ENCODING_UTF8)
 	defer text.cf_release(cf)
 	keys := [1]rawptr{text.kCTFontAttributeName}
 	values := [1]rawptr{font}

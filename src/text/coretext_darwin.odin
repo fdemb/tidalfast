@@ -78,24 +78,20 @@ foreign CoreFoundation {
 	CFRelease :: proc(cf: CFTypeRef) ---
 	CFRetain :: proc(cf: CFTypeRef) -> CFTypeRef ---
 	CFNumberCreate :: proc(allocator: rawptr, type: CFIndex, value: rawptr) -> CFTypeRef ---
-	CFEqual :: proc(a, b: CFTypeRef) -> bool ---
 	CFDataCreate :: proc(allocator: rawptr, bytes: [^]u8, length: CFIndex) -> CFDataRef ---
 	CFDataCreateWithBytesNoCopy :: proc(allocator: rawptr, bytes: [^]u8, length: CFIndex, bytes_deallocator: rawptr) -> CFDataRef ---
 	CFDataGetBytePtr :: proc(data: CFDataRef) -> [^]u8 ---
 	CFDataGetLength :: proc(data: CFDataRef) -> CFIndex ---
-	CFStringCreateWithBytes :: proc(allocator: rawptr, bytes: [^]u8, num_bytes: CFIndex, encoding: u32, external_representation: bool) -> CFStringRef ---
 	CFStringGetLength :: proc(s: CFStringRef) -> CFIndex ---
 	CFDictionaryCreate :: proc(allocator: rawptr, keys: [^]rawptr, values: [^]rawptr, count: CFIndex, key_callbacks: ^CFDictionaryKeyCallBacks, value_callbacks: ^CFDictionaryValueCallBacks) -> CFDictionaryRef ---
 	CFDictionaryGetValue :: proc(dict: CFDictionaryRef, key: rawptr) -> rawptr ---
 	CFDictionaryGetCount :: proc(dict: CFDictionaryRef) -> CFIndex ---
 	CFDictionaryGetKeysAndValues :: proc(dict: CFDictionaryRef, keys: [^]rawptr, values: [^]rawptr) ---
-	CFNumberGetValue :: proc(number: CFTypeRef, type: CFIndex, value: rawptr) -> bool ---
 	CFAttributedStringCreate :: proc(allocator: rawptr, s: CFStringRef, attributes: CFDictionaryRef) -> CFAttributedStringRef ---
 	CFArrayCreate :: proc(allocator: rawptr, values: [^]rawptr, count: CFIndex, callbacks: ^CFArrayCallBacks) -> CFArrayRef ---
 	CFCharacterSetCreateWithCharactersInString :: proc(allocator: rawptr, s: CFStringRef) -> CFTypeRef ---
 	CFArrayGetCount :: proc(array: CFArrayRef) -> CFIndex ---
 	CFArrayGetValueAtIndex :: proc(array: CFArrayRef, index: CFIndex) -> rawptr ---
-	CFURLGetFileSystemRepresentation :: proc(url: CFURLRef, resolve_against_base: bool, buffer: [^]u8, max_length: CFIndex) -> bool ---
 }
 
 @(default_calling_convention = "c")
@@ -160,10 +156,15 @@ foreign CoreText {
 // cf_string copies s into buf as UTF-8 and returns it, or "" if it doesn't
 // fit.
 cf_string :: proc(s: CFStringRef, buf: []u8) -> string {
-	if s == nil || !CF.StringGetCString(CF.String(s), raw_data(buf), CF.Index(len(buf)), CF.StringEncoding(CF_STRING_ENCODING_UTF8)) {
+	if s == nil || !CF.StringGetCString(CF.StringRef(s), cstring(raw_data(buf)), CF.Index(len(buf)), CF.StringEncoding(CF_STRING_ENCODING_UTF8)) {
 		return ""
 	}
 	return string(cstring(raw_data(buf)))
+}
+
+// cf_string_create makes a CFString of bytes in encoding.
+cf_string_create :: proc(bytes: []u8, encoding: u32) -> CFStringRef {
+	return CF.StringCreateWithBytes(nil, raw_data(bytes), CF.Index(len(bytes)), CF.StringEncoding(encoding), false)
 }
 
 cf_release :: proc(ref: CFTypeRef) {

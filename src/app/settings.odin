@@ -26,6 +26,7 @@ import "core:log"
 import "core:mem"
 import "core:os"
 import "core:path/filepath"
+import "core:reflect"
 import "core:strings"
 import "core:sync"
 
@@ -125,17 +126,18 @@ Player_Bar :: enum u8 {
 	Solid, // under them
 }
 
-// Settings_File is Settings as the JSON in the file.
+// Settings_File is Settings as the JSON in the file. Enums go by name, as
+// strings, so a name this build doesn't know reads as the default.
 @(private = "file")
 Settings_File :: struct {
 	bit_perfect:   bool,
-	scrollbars:    ui.Scrollbars,
-	bar:           Player_Bar,
+	scrollbars:    string,
+	bar:           string,
 	device_change: Maybe(Device_Change_File) `json:"device_change,omitempty"`,
 	volume:        Maybe(f32) `json:"volume,omitempty"`, // missing in files from before it was saved
 	shuffle:       bool,
-	repeat:        audio.Repeat,
-	title_bar:     Title_Bar,
+	repeat:        string,
+	title_bar:     string,
 	still_covers:  bool,
 	button_layout: string `json:"button_layout,omitempty"`,
 }
@@ -170,7 +172,11 @@ settings_decode_json :: proc(data: []u8) -> (st: Settings, ok: bool) {
 	if json.unmarshal(data, &f, allocator = context.temp_allocator) != nil {
 		return {volume = VOLUME_DEFAULT}, false
 	}
-	st = {bit_perfect = f.bit_perfect, scrollbars = f.scrollbars, bar = f.bar, volume = clamp(f.volume.? or_else VOLUME_DEFAULT, 0, 1), shuffle = f.shuffle, repeat = f.repeat, title_bar = f.title_bar, still_covers = f.still_covers}
+	st = {bit_perfect = f.bit_perfect, volume = clamp(f.volume.? or_else VOLUME_DEFAULT, 0, 1), shuffle = f.shuffle, still_covers = f.still_covers}
+	st.scrollbars, _ = reflect.enum_from_name(ui.Scrollbars, f.scrollbars)
+	st.bar, _ = reflect.enum_from_name(Player_Bar, f.bar)
+	st.repeat, _ = reflect.enum_from_name(audio.Repeat, f.repeat)
+	st.title_bar, _ = reflect.enum_from_name(Title_Bar, f.title_bar)
 	if f.button_layout != "" {
 		st.button_layout = button_layout_parse(f.button_layout)
 	}
@@ -192,12 +198,12 @@ settings_save :: proc(path: string, st: Settings) -> bool {
 	}
 	f := Settings_File {
 		bit_perfect = st.bit_perfect,
-		scrollbars  = st.scrollbars,
-		bar         = st.bar,
+		scrollbars  = fmt.tprint(st.scrollbars),
+		bar         = fmt.tprint(st.bar),
 		volume      = st.volume,
 		shuffle     = st.shuffle,
-		repeat      = st.repeat,
-		title_bar   = st.title_bar,
+		repeat      = fmt.tprint(st.repeat),
+		title_bar   = fmt.tprint(st.title_bar),
 		still_covers = st.still_covers,
 	}
 	if l, ok := st.button_layout.?; ok {
@@ -207,7 +213,7 @@ settings_save :: proc(path: string, st: Settings) -> bool {
 		c := st.device
 		f.device_change = Device_Change_File{audio.device_change_uid(&c), c.orig_rate, c.orig_format, c.rate}
 	}
-	data, merr := json.marshal(f, {pretty = true, use_enum_names = true}, context.temp_allocator)
+	data, merr := json.marshal(f, {pretty = true}, context.temp_allocator)
 	if merr != nil {
 		return false
 	}

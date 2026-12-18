@@ -122,13 +122,13 @@ get_array :: proc(id: Audio_Object_ID, selector, scope: u32, $T: typeid) -> []T 
 
 // string_property reads a CFString property into the temp allocator.
 string_property :: proc(id: Audio_Object_ID, selector: u32) -> string {
-	str: CF.String
+	str: CF.StringRef
 	if !get(id, selector, SCOPE_GLOBAL, &str) || str == nil {
 		return ""
 	}
-	defer CF.CFRelease(CF.TypeRef(str))
+	defer CF.Release(str)
 	buf := make([]u8, 256, context.temp_allocator)
-	if !CF.StringGetCString(str, raw_data(buf), CF.Index(len(buf)), CF.StringEncoding(CF.StringBuiltInEncodings.UTF8)) {
+	if !CF.StringGetCString(str, cstring(raw_data(buf)), CF.Index(len(buf)), CF.StringEncoding(CF.StringBuiltInEncodings.UTF8)) {
 		return ""
 	}
 	return string(cstring(raw_data(buf)))

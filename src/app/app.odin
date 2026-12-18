@@ -73,7 +73,9 @@ State :: struct {
 }
 
 main :: proc() {
-	os.exit(int(shell_main(i32(len(runtime.args__)), raw_data(runtime.args__))))
+	// Windows holds UTF-16 arguments here, which its shell doesn't read.
+	args := runtime.args__.([]cstring) or_else nil
+	os.exit(int(shell_main(i32(len(args)), raw_data(args))))
 }
 
 // Linked in by build.py: shell/shell_cocoa.m on macOS, shell/shell_wayland.c

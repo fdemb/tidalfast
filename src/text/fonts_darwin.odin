@@ -9,6 +9,7 @@ import "base:intrinsics"
 import "core:hash"
 import "core:slice"
 import "core:strings"
+import CF "core:sys/darwin/CoreFoundation"
 
 import "../../third_party/kbts"
 import "../sys"
@@ -201,7 +202,7 @@ instance_axes :: proc(face: ^Face, ct: Font_Ref) {
 	for i in 0 ..< n {
 		tag: i64
 		value: CGFloat
-		if CFNumberGetValue(keys[i], CF_NUMBER_SINT64_TYPE, &tag) && CFNumberGetValue(values[i], CF_NUMBER_CGFLOAT_TYPE, &value) {
+		if CF.NumberGetValue(CF.NumberRef(keys[i]), CF.NumberType(CF_NUMBER_SINT64_TYPE), &tag) && CF.NumberGetValue(CF.NumberRef(values[i]), CF.NumberType(CF_NUMBER_CGFLOAT_TYPE), &value) {
 			add_axis(face, intrinsics.byte_swap(u32(tag)), f32(value))
 		}
 	}
@@ -223,7 +224,7 @@ load :: proc(l: ^Loader, req: Load_Request) -> (res: Load_Result) {
 		return
 	}
 	r := req.codepoint
-	str := CFStringCreateWithBytes(nil, ([^]u8)(&r), 4, CF_STRING_ENCODING_UTF32LE, false)
+	str := cf_string_create(([^]u8)(&r)[:4], CF_STRING_ENCODING_UTF32LE)
 	defer cf_release(str)
 	ct := CTFontCreateForString(l.primary[req.font], str, {0, CFStringGetLength(str)})
 	found := ct != nil && known_or_load(l, ct, r, &res)
@@ -387,7 +388,7 @@ search_fallback :: proc(l: ^Loader, font: Font, str: CFStringRef, r: rune, res: 
 warm_face :: proc(face: ^Face, r: rune) {
 	if face.coretext_shaping {
 		r := r
-		str := CFStringCreateWithBytes(nil, ([^]u8)(&r), 4, CF_STRING_ENCODING_UTF32LE, false)
+		str := cf_string_create(([^]u8)(&r)[:4], CF_STRING_ENCODING_UTF32LE)
 		defer cf_release(str)
 		keys := [1]rawptr{kCTFontAttributeName}
 		values := [1]rawptr{face.ct}
@@ -423,7 +424,7 @@ warm_face :: proc(face: ^Face, r: rune) {
 font_path :: proc(ct: CTFontRef, buf: []u8) -> bool {
 	url := CTFontCopyAttribute(ct, kCTFontURLAttribute)
 	defer cf_release(url)
-	return url != nil && CFURLGetFileSystemRepresentation(url, true, raw_data(buf), len(buf))
+	return url != nil && bool(CF.URLGetFileSystemRepresentation(CF.URLRef(url), true, raw_data(buf), CF.Index(len(buf))))
 }
 
 // collection_index returns the index of the face in a .ttc whose name
@@ -516,7 +517,7 @@ raster_font :: proc(face: ^Face, px_size, size: f32) -> CTFontRef {
 coretext_shape :: proc(t: ^State, face: int, sh: ^Shaping, start, end: int, size: f32, pending: ^bool) -> f32 {
 	font := sized_font(&t.faces[face], size)
 	runes := sh.runes
-	str := CFStringCreateWithBytes(nil, ([^]u8)(raw_data(runes[start:])), (end - start) * 4, CF_STRING_ENCODING_UTF32LE, false)
+	str := cf_string_create(([^]u8)(raw_data(runes[start:]))[:(end - start) * 4], CF_STRING_ENCODING_UTF32LE)
 	defer cf_release(str)
 	keys := [1]rawptr{kCTFontAttributeName}
 	values := [1]rawptr{font}
@@ -555,7 +556,7 @@ coretext_shape :: proc(t: ^State, face: int, sh: ^Shaping, start, end: int, size
 		CTRunGetAdvances(run, {}, raw_data(advances))
 		CTRunGetStringIndices(run, {}, raw_data(indices))
 		run_face := face
-		if run_font := CFDictionaryGetValue(CTRunGetAttributes(run), kCTFontAttributeName); run_font != nil && !CFEqual(run_font, font) {
+		if run_font := CFDictionaryGetValue(CTRunGetAttributes(run), kCTFontAttributeName); run_font != nil && !CF.Equal(run_font, font) {
 			run_face = run_font_face(t, run_font, font_name_hash(run_font))
 			if run_face == PENDING {
 				pending^ = true

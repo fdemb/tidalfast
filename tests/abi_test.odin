@@ -125,7 +125,7 @@ emit_fields :: proc(want, c: ^strings.Builder, name: string, type: typeid, prefi
 		if f.name == "_" {
 			continue
 		}
-		if f.is_using {
+		if .Using in f.flags {
 			inner := prefix
 			for p in prefixes {
 				if p.type == f.type.id {

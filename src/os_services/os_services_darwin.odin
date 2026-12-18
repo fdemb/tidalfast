@@ -9,6 +9,7 @@ package os_services
 import "base:runtime"
 import "core:os"
 import "core:strings"
+import CF "core:sys/darwin/CoreFoundation"
 import "core:sys/posix"
 
 foreign import CoreFoundation "system:CoreFoundation.framework"
@@ -51,12 +52,10 @@ foreign CoreFoundation {
 	kCFBooleanTrue: CFTypeRef
 
 	CFRelease :: proc(cf: CFTypeRef) ---
-	CFStringCreateWithBytes :: proc(alloc: rawptr, bytes: [^]u8, count: CFIndex, encoding: u32, external: bool) -> CFStringRef ---
 	CFDataCreate :: proc(alloc: rawptr, bytes: [^]u8, length: CFIndex) -> CFDataRef ---
 	CFDataGetBytePtr :: proc(data: CFDataRef) -> [^]u8 ---
 	CFDataGetLength :: proc(data: CFDataRef) -> CFIndex ---
 	CFDictionaryCreate :: proc(alloc: rawptr, keys: [^]CFTypeRef, values: [^]CFTypeRef, count: CFIndex, key_callbacks: ^CFDictionaryKeyCallBacks, value_callbacks: ^CFDictionaryValueCallBacks) -> CFDictionaryRef ---
-	CFURLCreateWithBytes :: proc(alloc: rawptr, bytes: [^]u8, length: CFIndex, encoding: u32, base: CFURLRef) -> CFURLRef ---
 }
 
 @(private, default_calling_convention = "c")
@@ -84,7 +83,7 @@ foreign CoreServices {
 
 @(private)
 cf_string :: proc(s: string) -> CFStringRef {
-	return CFStringCreateWithBytes(nil, raw_data(s), len(s), CF_STRING_ENCODING_UTF8, false)
+	return CF.StringCreateWithBytes(nil, raw_data(s), CF.Index(len(s)), CF.StringEncoding(CF_STRING_ENCODING_UTF8), false)
 }
 
 // src/text declares kCFTypeDictionaryKeyCallBacks and its value twin too,
@@ -171,7 +170,7 @@ secret_delete :: proc(service, account: string) -> Status {
 // https://.
 open_url :: proc(url: string) -> bool {
 	full := url if strings.contains(url, "://") else strings.concatenate({"https://", url}, context.temp_allocator)
-	u := CFURLCreateWithBytes(nil, raw_data(full), len(full), CF_STRING_ENCODING_UTF8, nil)
+	u := CF.URLCreateWithBytes(nil, raw_data(full), CF.Index(len(full)), CF.StringEncoding(CF_STRING_ENCODING_UTF8), nil)
 	if u == nil {
 		return false
 	}

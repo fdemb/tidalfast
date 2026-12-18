@@ -1,6 +1,7 @@
 package tidal_tests
 
 import "base:runtime"
+import "core:c"
 import "core:fmt"
 import "core:hash"
 import "core:mem/virtual"
@@ -418,7 +419,7 @@ png_of :: proc(src: []u8, w, h, channels: int) -> []u8 {
 		out := (^[dynamic]u8)(ctx)
 		append(out, ..([^]u8)(data)[:size])
 	}
-	stbi.write_png_to_func(write, &png, i32(w), i32(h), i32(channels), raw_data(src), i32(w * channels))
+	stbi.write_png_to_func(write, &png, i32(w), i32(h), i32(channels), raw_data(src), c.ptrdiff_t(w * channels))
 	return png[:]
 }
 
