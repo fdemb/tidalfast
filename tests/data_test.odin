@@ -674,3 +674,24 @@ frame_arena_reclaims_tail_after_spike :: proc(t: ^testing.T) {
 	app.frame_arena_reset(s)
 	testing.expect_value(t, s.frame_reclaimed_from, app.FRAME_KEEP)
 }
+
+@(test)
+track_row_uses_ready_player_cover_when_thumbnail_fails :: proc(t: ^testing.T) {
+	s := new(app.State)
+	defer free(s)
+	s.renderer.scale = 2
+	s.frame_count = 1
+	player := app.cover_want(s, .Album, "album", 56, app.PRIORITY_COVER)
+	row := app.cover_want(s, .Album, "album", 40, app.PRIORITY_COVER_NEAR)
+	cover.place(&s.data.covers, player.key, 1, 0)
+	cover.set_failed(&s.data.covers, row.key, 0)
+	s.frame_count += 1
+	got := app.cover_want(s, .Album, "album", 40, app.PRIORITY_COVER)
+	testing.expect(t, got == player)
+	testing.expect_value(t, player.wanted_frame, s.frame_count)
+	cover.place(&s.data.covers, row.key, 2, 1)
+	s.ui.time = 1
+	testing.expect(t, app.cover_want(s, .Album, "album", 40, app.PRIORITY_COVER) == player)
+	s.ui.time += cover.FADE_SECONDS
+	testing.expect(t, app.cover_want(s, .Album, "album", 40, app.PRIORITY_COVER) == row)
+}

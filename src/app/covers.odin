@@ -64,7 +64,23 @@ cover_want :: proc(s: ^State, kind: cover.Kind, id: string, points: f32, priorit
 	}
 	px := int(points * s.renderer.scale + 0.5)
 	fetch := cover.pick_size(kind, points, s.renderer.scale)
-	return cover.want(&s.data.covers, kind, id, px, fetch, s.frame_count, priority)
+	cache := &s.data.covers
+	e := cover.want(cache, kind, id, px, fetch, s.frame_count, priority)
+	if kind != .Album || points >= PLAYER_COVER || cover.alpha(e, s.ui.time) == 1 {
+		return e
+	}
+	// Keep showing the player image until the thumbnail has finished fading in.
+	player_px := int(PLAYER_COVER * s.renderer.scale + 0.5)
+	player := cover.lookup(cache, cover.key_of(id, player_px))
+	if player == nil || player.state != .Ready {
+		return e
+	}
+	if e != nil && e.state == .Ready && e.ready_time <= player.ready_time {
+		return e
+	}
+	player.last_used = s.frame_count
+	player.wanted_frame = s.frame_count
+	return player
 }
 
 // cover_prefetch asks for the covers of rows [first, last) without drawing

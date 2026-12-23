@@ -72,6 +72,7 @@ SIDEBAR_DEFAULT :: 250
 MAIN_MIN :: 360 // the sidebar stops growing before the main view gets narrower
 HANDLE_W :: 5
 PLAYER_BAR_H :: 88
+PLAYER_COVER :: 56
 STATUS_BAR_H :: 22
 // The player bar's blur of the views under it.
 BAR_BLUR :: 20
@@ -1121,7 +1122,7 @@ draw_player_bar :: proc(s: ^State, w, h: f32) {
 		title := "Nothing playing"
 		if item != nil {
 			title = item.title
-			cover_art(s, .Album, item.cover, u32(s.playback.index) * 2654435761 >> 7, 56, ui.px(56))
+			cover_art(s, .Album, item.cover, u32(s.playback.index) * 2654435761 >> 7, PLAYER_COVER, ui.px(PLAYER_COVER))
 			ui.spacer(ui.px(12))
 		}
 		ui.column("", {}, ui.fill(), ui.fill())
