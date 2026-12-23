@@ -12,6 +12,8 @@ import "core:time"
 
 import app "../src/app"
 import "../src/audio"
+import "../src/cover"
+import "../src/ui"
 import "../src/jobs"
 import "../src/tidal"
 
@@ -1459,4 +1461,46 @@ sign_out_with_the_disk_queue_stopped_forgets_at_once :: proc(t: ^testing.T) {
 	_, saved := keychain_auth(d)
 	testing.expect(t, !saved, "the keychain item went")
 	testing.expect(t, !os.exists(user_dir), "the account's folder went")
+}
+
+@(test)
+thumbnail_from_cached_player_image :: proc(t: ^testing.T) {
+	dir := cache_dir("thumbnail")
+	defer delete(dir, runtime.heap_allocator())
+	defer os.remove_all(dir)
+	s := cache_state(dir)
+	defer cache_state_free(s)
+	d := &s.data
+	d.api = app.small("http://127.0.0.1:1")
+	app.session_open(d)
+	cdir, path := app.cover_file(d, "album", 160)
+	app.cover_write(d, cdir, path, png_of(make([]u8, 160 * 160, context.temp_allocator), 160, 160, 1))
+	job := app.Cover_Job{image = {id = app.small("album"), size = 80, fetch = 80}}
+	res := app.run_job(d, {payload = job})
+	defer app.result_free(&res)
+	img, ok := res.payload.(app.Image_Result)
+	testing.expect(t, ok && img.w == 80 && img.h == 80)
+}
+
+@(test)
+visible_cover_retries_on_deadline :: proc(t: ^testing.T) {
+	s := cache_state()
+	defer cache_state_free(s)
+	ui.init(&s.ui)
+	s.renderer.scale = 2
+	for now, i in ([2]f64{1, 1 + cover.RETRY_SECONDS}) {
+		s.frame_count += 1
+		ui.begin_frame(&s.ui, nil, nil, nil, 300, 200, now)
+		e := app.cover_want(s, .Album, "album", 40, app.PRIORITY_COVER)
+		if i == 0 {
+			cover.set_failed(&s.data.covers, e.key, now)
+		}
+		ui.end_frame()
+		app.covers_schedule(s)
+		if i == 0 {
+			testing.expect_value(t, ui.wake_after(&s.ui), f32(cover.RETRY_SECONDS))
+		} else {
+			testing.expect_value(t, e.state, cover.State.Queued)
+		}
+	}
 }

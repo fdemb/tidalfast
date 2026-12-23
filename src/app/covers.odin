@@ -133,10 +133,18 @@ covers_schedule :: proc(s: ^State) {
 	for &e in d.covers.entries {
 		switch e.state {
 		case .Free, .Queued, .Ready:
-		case .Wanted:
+		case .Failed, .Wanted:
 			if e.wanted_frame != frame {
 				cover.remove(&d.covers, &e)
 				continue
+			}
+			if e.state == .Failed {
+				retry := e.ready_time + cover.RETRY_SECONDS
+				if s.ui.time < retry {
+					ui.wake_at(retry)
+					continue
+				}
+				e.state = .Wanted
 			}
 			job := Job {
 				payload = Cover_Job{key = e.key, image = {id = small(cover.entry_id(&e)), size = e.px, fetch = e.fetch}},
@@ -144,14 +152,6 @@ covers_schedule :: proc(s: ^State) {
 			if room > 0 && jobs.push(&d.queue, job, e.priority) {
 				e.state = .Queued
 				room -= 1
-			}
-		case .Failed:
-			// Forgotten once off screen, so it's tried again when it comes
-			// back, or after a while if it stays.
-			if e.wanted_frame != frame {
-				cover.remove(&d.covers, &e)
-			} else if s.ui.time - e.ready_time > cover.RETRY_SECONDS {
-				e.state = .Wanted
 			}
 		}
 	}

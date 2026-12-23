@@ -411,7 +411,6 @@ temp_tail_is_whole_pages_past_keep :: proc(t: ^testing.T) {
 	testing.expect_value(t, size, 0)
 }
 
-@(private = "file")
 png_of :: proc(src: []u8, w, h, channels: int) -> []u8 {
 	png := make([dynamic]u8, context.temp_allocator)
 	write :: proc "c" (ctx: rawptr, data: rawptr, size: i32) {

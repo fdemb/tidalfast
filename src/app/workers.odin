@@ -946,39 +946,58 @@ fetch_size :: proc(job: Image_Job) -> int {
 }
 
 @(private = "file")
+cached_image :: proc(path: string, size: int) -> (Image_Result, bool) {
+	body, cached := cover_read(path)
+	if !cached {
+		return {}, false
+	}
+	defer delete(body, runtime.heap_allocator())
+	pixels, w, h, ok := cover.decode(body, size)
+	if !ok {
+		os.remove(path)
+		return {}, false
+	}
+	return {pixels, w, h}, true
+}
+
+@(private = "file")
 run_cover :: proc(d: ^Data, job: Image_Job, res: ^Result) {
 	s := d.session
 	id := job.id
 	heap := runtime.heap_allocator()
 	dir, path := cover_file(d, small_str(&id), fetch_size(job))
-	body, cached := cover_read(path)
-	if !cached {
-		url := cover.url(s.config.image_url, small_str(&id), fetch_size(job), context.temp_allocator)
-		err: tidal.Error
-		body, err = tidal.resource_get(s, url, heap)
-		if err != nil {
-			// Not fail: covers carry no token, so a 401 here says nothing
-			// about the login. The cover is marked failed and tried again
-			// later.
-			e, _ := err.?
-			res.err = e.kind
-			res.message = small(tidal.error_string(err, context.temp_allocator))
+	if img, ok := cached_image(path, int(job.size)); ok {
+		res.payload = img
+		return
+	}
+	// A restored player can have the 160 px JPEG on disk while the
+	// list has no 80 px copy. Downsample it even when offline.
+	if dir != "" && fetch_size(job) == 80 {
+		larger := fmt.tprintf("%s/%s-160.jpg", dir, small_str(&id))
+		if img, ok := cached_image(larger, int(job.size)); ok {
+			res.payload = img
 			return
 		}
+	}
+	url := cover.url(s.config.image_url, small_str(&id), fetch_size(job), context.temp_allocator)
+	body, err := tidal.resource_get(s, url, heap)
+	if err != nil {
+		// Not fail: covers carry no token, so a 401 here says nothing
+		// about the login. The cover is marked failed and tried again
+		// later.
+		e, _ := err.?
+		res.err = e.kind
+		res.message = small(tidal.error_string(err, context.temp_allocator))
+		return
 	}
 	defer delete(body, heap)
 	pixels, w, h, ok := cover.decode(body, int(job.size))
 	if !ok {
-		if cached {
-			os.remove(path)
-		}
 		res.err = .Bad_Response
 		res.message = small("not an image")
 		return
 	}
-	if !cached {
-		cover_write(d, dir, path, body)
-	}
+	cover_write(d, dir, path, body)
 	res.payload = Image_Result{pixels, w, h}
 }
 
