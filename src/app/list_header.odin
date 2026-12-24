@@ -162,7 +162,10 @@ LIST_KIND_NAMES := [List_Kind]string {
 // draw_list_hero is the hero, width wide less the scrollbar's gutter.
 // artist is the album's artist's page, for the album's year.
 draw_list_hero :: proc(s: ^State, h: List_Header, kind: List_Kind, art: Hero_Art, artist: ^Artist_Page) {
-	ui.column("hero", {}, ui.fill(), ui.px(h.hero))
+	hero := ui.column("hero", {}, ui.fill(), ui.px(h.hero))
+	defer if ui.right_clicked_in(hero) {
+		ui.open_menu_at_click("list_menu")
+	}
 	ui.spacer(ui.px(hero_top(h.nav)))
 	ui.row("", {}, ui.fill(), ui.px(art.side))
 	ui.spacer(ui.px(LIST_PAD + 8))
@@ -341,27 +344,29 @@ list_play_button :: proc(s: ^State, id: string, side: f32) {
 	ui.tooltip(sig, "Pause" if playing else "Play")
 }
 
-// draw_list_menu is the More button's menu: Play and Shuffle, an album's
+// draw_list_menu is the menu of the More button and of a right click on the
+// hero: Play and Shuffle, an album's
 // artist, and the list's link.
 draw_list_menu :: proc(s: ^State, kind: List_Kind) {
-	if ui.menu("list_menu") {
+	if ui.menu("list_menu", MENU_W) {
 		ui.text_style(.Regular, 13, TEXT)
-		if ui.menu_item("Play").clicked {
+		playable := row_playable(s, 0)
+		if ui.menu_item("Play", text.ICON_PLAY_BOLD, playable).clicked {
 			pending_set(s, Play_Row{order = .In_Order})
 		}
-		if ui.menu_item("Shuffle").clicked {
+		if ui.menu_item("Shuffle", text.ICON_SHUFFLE, playable).clicked {
 			pending_set(s, Play_Row{order = .Shuffled})
 		}
 		row := view_row(s, 0)
 		if kind == .Album && row != nil && (s.data.fake || first_artist(row.artists) != 0) {
 			ui.menu_separator()
-			if ui.menu_item("Go to artist").clicked {
+			if ui.menu_item("Go to artist", text.ICON_USER).clicked {
 				open_artist_of(s, row.artist, row.artists, 0, fake_row_index(s, 0))
 			}
 		}
 		if link, name := list_link(s); link != "" {
 			ui.menu_separator()
-			if ui.menu_item(name).clicked {
+			if ui.menu_item(name, text.ICON_LINK).clicked {
 				ui.copy_to_clipboard(link)
 				set_status(s, .Copied_Page, -1)
 			}
@@ -373,19 +378,10 @@ draw_list_menu :: proc(s: ^State, kind: List_Kind) {
 // copies it, or "" for one without, such as Liked Songs.
 list_link :: proc(s: ^State) -> (link, name: string) {
 	v := &s.data.view
-	if s.data.fake || v.id.len == 0 {
+	if s.data.fake {
 		return
 	}
-	id := small_str(&v.id)
-	#partial switch v.source {
-	case .Album:
-		return fmt.tprintf("https://tidal.com/browse/album/%s", id), "Copy album link"
-	case .Playlist:
-		return fmt.tprintf("https://tidal.com/browse/playlist/%s", id), "Copy playlist link"
-	case .Artist:
-		return fmt.tprintf("https://tidal.com/browse/artist/%s", id), "Copy artist link"
-	}
-	return
+	return source_link(v.source, small_str(&v.id))
 }
 
 // draw_pinned_header pins the bar and the headings to the top of list,

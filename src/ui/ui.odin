@@ -278,6 +278,8 @@ State :: struct {
 	hot_by_mouse:   bool, // the mouse moving made hot what it is, not boxes moving under it
 	active:         [platform.Mouse_Button]Key,
 	pressed:        [platform.Mouse_Button]Key, // this frame
+	right_pressed:  bool, // the right button went down this frame, on a box or not
+	right_pos:      [2]f32, // where it last did
 	released:       [platform.Mouse_Button]Key,
 	clicked:        [platform.Mouse_Button]Key,
 	release_click:  [platform.Mouse_Button]bool, // the active box clicks on the release
@@ -323,6 +325,7 @@ State :: struct {
 	menu_open:      bool,
 	menu_pos:       [2]f32,
 	menu_up:        bool, // the menu's bottom goes at menu_pos, see open_menu
+	field_menu:     Key, // the text field the open field menu is for
 	menu_built:     bool,
 	menu_focus_new: bool, // the first menu item built takes the focus
 	menu_saved:     Key, // the focus before the menu opened, restored when it closes
@@ -599,6 +602,7 @@ cancel_buttons :: proc(u: ^State, buttons: platform.Mouse_Buttons) {
 process_events :: proc(u: ^State, events: []platform.Event, text_bytes: []u8) {
 	input_begin_frame(&u.input)
 	u.pressed = {}
+	u.right_pressed = false
 	u.released = {}
 	u.clicked = {}
 	u.double_clicked = 0
@@ -750,6 +754,10 @@ mouse_pressed :: proc(u: ^State, e: platform.Event) {
 	hover := hit_at(u, pos)
 	u.active[e.button] = hover
 	u.pressed[e.button] = hover
+	if e.button == .Right {
+		u.right_pressed = true
+		u.right_pos = pos
+	}
 	if e.button == .Left {
 		u.drag_start = pos
 		u.drag_moved = false
@@ -1504,6 +1512,46 @@ signal :: proc(b: ^Box) -> (s: Signal) {
 		}
 	}
 	return
+}
+
+// right_click_pos is where the right button last went down. The mouse may
+// have moved on since.
+right_click_pos :: proc() -> [2]f32 {
+	return ctx.right_pos
+}
+
+// open_menu_at_click opens the menu id at right_click_pos.
+open_menu_at_click :: proc(id: string) {
+	open_menu(id, ctx.right_pos)
+}
+
+// right_clicked_in says whether the right button went down this frame over b,
+// a keyed box, or anything in it, such as a link that takes its own clicks.
+// Nothing drawn over b counts. Ask once b's children are built.
+right_clicked_in :: proc(b: ^Box) -> bool {
+	u := ctx
+	if !u.right_pressed || !rect_contains(b.clip, u.right_pos) {
+		return false
+	}
+	hit := box_lookup(u, u.pressed[.Right])
+	if hit == nil {
+		return u.pressed[.Right] == 0
+	}
+	if hit.last_frame != u.frame {
+		return false
+	}
+	for p := hit; p != nil; p = p.parent {
+		if p == b {
+			return true
+		}
+	}
+	// What b is in has the press when b takes none.
+	for p := b.parent; p != nil; p = p.parent {
+		if p == hit {
+			return true
+		}
+	}
+	return false
 }
 
 // Parents and scopes

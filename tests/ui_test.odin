@@ -2554,7 +2554,7 @@ test_ui_floating_layer_ignores_the_style_around_it :: proc(t: ^testing.T) {
 	if testing.expect(t, item != nil, "the menu item shows") {
 		testing.expect_value(t, item.font, text.Font.Regular)
 		testing.expect_value(t, item.font_size, 13)
-		testing.expect_value(t, item.radius, 0)
+		testing.expect_value(t, item.radius, ui.MENU_RADIUS - ui.MENU_PAD)
 	}
 
 	ui.close_menu()

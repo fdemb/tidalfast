@@ -216,17 +216,11 @@ dot :: proc(color: render.Color) {
 
 @(private = "file")
 draw_signal_path :: proc(s: ^State) {
-	ui.text_style(.Semibold, 11, DIM)
-	ui.set_next_text_pad(14)
-	ui.label("Signal path", ui.fill(), ui.px(24))
+	ui.menu_heading("Signal path")
 	for step in signal_path(s) {
 		ui.row("", {}, ui.fill(), ui.px(24))
-		ui.spacer(ui.px(14))
-		if step.mark == .None {
-			ui.spacer(ui.px(OUTPUT_DOT))
-		} else {
-			dot(mark_color(step.mark))
-		}
+		ui.spacer(ui.px(ui.MENU_ITEM_PAD))
+		dot(mark_color(step.mark) if step.mark != .None else SURFACE_ACTIVE)
 		ui.spacer(ui.px(8))
 		ui.text_pad(0)
 		ui.text_style(.Medium, 12, TEXT)
@@ -234,19 +228,19 @@ draw_signal_path :: proc(s: ^State) {
 		ui.spacer(ui.px(8))
 		ui.text_style(.Regular, 12, SECONDARY)
 		ui.label(step.detail, ui.fill(), ui.fill())
-		ui.spacer(ui.px(14))
+		ui.spacer(ui.px(ui.MENU_ITEM_PAD))
 	}
 	ui.menu_separator()
 	_, mark := output_label(s)
 	color := mark_color(mark) if mark != .None else SECONDARY
 	ui.text_style(.Regular, 12, color)
-	ui.set_next_text_pad(14)
+	ui.set_next_text_pad(ui.MENU_ITEM_PAD)
 	ui.label(output_description(s), ui.fill(), ui.px(26))
 	when audio.BIT_PERFECT {
 		ui.menu_separator()
 		ui.text_style(.Regular, 13, TEXT)
 		on := s.settings.bit_perfect
-		if ui.menu_item(fmt.tprintf("%s Bit-perfect output###bit_perfect", "✓" if on else "   ")).clicked {
+		if ui.menu_item("Bit-perfect output###bit_perfect", text.ICON_SPEAKER_HIFI, checked = on).clicked {
 			st := s.settings
 			st.bit_perfect = !on
 			settings_set(s, st)

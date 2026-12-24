@@ -36,6 +36,17 @@ bold gear e270
 bold caret-up-down e140
 bold sign-out e42a
 bold user e4c2
+bold play e3d0
+bold vinyl-record ecac
+bold link e2e2
+bold user-plus e4d0
+bold user-minus e4ce
+bold playlist e6aa
+bold arrow-right e06c
+bold scissors eae0
+bold copy e1ca
+bold clipboard-text e198
+bold selection-all e746
 "
 
 for weight in fill bold; do

@@ -89,12 +89,12 @@ draw_user_row :: proc(s: ^State) {
 
 	if ui.menu(USER_MENU, b.rect.w) {
 		ui.text_style(.Regular, 13, TEXT)
-		if ui.menu_item("Settings###user_settings").clicked {
+		if ui.menu_item("Settings###user_settings", text.ICON_GEAR).clicked {
 			pending_set(s, Settings_Place{})
 		}
 		if d.account == .Signed_In {
 			ui.menu_separator()
-			if ui.menu_item("Log out###log_out").clicked {
+			if ui.menu_item("Log out###log_out", text.ICON_SIGN_OUT).clicked {
 				pending_set(s, Log_Out{})
 			}
 		}

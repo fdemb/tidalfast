@@ -5,8 +5,16 @@ import "core:math"
 import "../render"
 import "../text"
 
-MENU_BACKGROUND :: render.Color{0.13, 0.13, 0.13, 1}
-MENU_BORDER :: render.Color{1, 1, 1, 0.08}
+MENU_BACKGROUND :: render.Color{0.155, 0.155, 0.165, 1}
+MENU_BACKGROUND_END :: render.Color{0.125, 0.125, 0.135, 1} // at the bottom
+MENU_BORDER :: render.Color{1, 1, 1, 0.055}
+MENU_LINE :: render.Color{1, 1, 1, 0.035} // between groups of items
+MENU_SHADOW :: Shadow{blur = 36, y = 14, alpha = 0.6}
+MENU_RADIUS :: 11
+MENU_PAD :: 5 // between the panel's edge and its items
+MENU_ITEM_H :: 30
+MENU_ITEM_PAD :: 9 // between an item's ends and what's in it
+MENU_ICON :: 16
 
 TOOLTIP_H :: 26
 TOOLTIP_GAP :: 6 // between a tooltip and its box
@@ -417,7 +425,6 @@ menu_is_open :: proc(id: string) -> bool {
 @(private)
 menu_end :: proc(open: bool) {
 	if open {
-		spacer(px(6))
 		pop_parent()
 		floating_end()
 	}
@@ -440,9 +447,12 @@ menu :: proc(id: string, width: f32 = 220) -> bool {
 	}
 	set_next_background(MENU_BACKGROUND)
 	set_next_border_color(MENU_BORDER)
-	set_next_radius(8)
+	set_next_radius(MENU_RADIUS)
+	set_next_shadow(MENU_SHADOW)
 	b := box_make(id, flags, px(width), children_sum())
+	b.gradient = MENU_BACKGROUND_END
 	b.child_axis = .Y
+	b.pad = MENU_PAD
 	accessible(b, .Menu, "")
 	b.open_t = approach(u, b.open_t, 1 if u.menu_open else 0, 1 - math.exp(-u.dt * 24), 0.01)
 	u.menu_built = true
@@ -459,21 +469,46 @@ menu :: proc(id: string, width: f32 = 220) -> bool {
 	b.flip_y = b.fixed_pos.y
 	b.opacity = b.open_t
 	push_parent(b)
-	spacer(px(6))
 	return true
 }
 
-menu_item :: proc(id: string) -> Signal {
+// menu_item is a line of a menu, with icon, one of text's .Icon ones, before
+// its label. One that's off is dim and takes no input. checked gives it a
+// check mark at its end while true, for a setting the item switches.
+menu_item :: proc(id: string, icon := "", enabled := true, checked: Maybe(bool) = nil) -> Signal {
 	u := ctx
-	flags := Box_Flags{.Clickable, .Focusable, .Draw_Text, .Draw_Hot_Effects, .Focus_Is_Hot, .No_Focus_Ring, .Instant_Hover}
-	if !u.menu_open {
+	flags := Box_Flags{.Clickable, .Focusable, .Draw_Hot_Effects, .Focus_Is_Hot, .No_Focus_Ring, .Instant_Hover}
+	if !u.menu_open || !enabled {
 		flags += {.Disabled}
 	}
-	set_next_text_pad(14)
-	set_next_hover_color({1, 1, 1, 0.08})
-	b := box_make(id, flags, fill(), px(30))
-	accessible(b, .Menu_Item, b.label)
-	if u.menu_focus_new && u.menu_open && b.key != 0 {
+	set_next_radius(MENU_RADIUS - MENU_PAD)
+	set_next_hover_color({1, 1, 1, 0.05})
+	b := box_make(id, flags, fill(), px(MENU_ITEM_H))
+	b.opacity = 1 if enabled else 0.35
+	on, checks := checked.?
+	accessible(b, .Menu_Item, b.label, ("On" if on else "Off") if checks else "")
+	{
+		parent(b)
+		spacer(px(MENU_ITEM_PAD))
+		if icon != "" {
+			set_next_font(.Icon)
+			set_next_font_size(MENU_ICON)
+			set_next_text_align(.Center)
+			glyph := label(icon, px(MENU_ICON), fill())
+			glyph.text_color.a *= 0.65 + 0.35 * b.hot_t
+			spacer(px(10))
+		}
+		label(b.label, fill(), fill())
+		if checks {
+			set_next_font(.Icon)
+			set_next_font_size(14)
+			set_next_text_color(ACCENT)
+			set_next_text_align(.Center)
+			label(text.ICON_CHECK if on else "", px(MENU_ICON), fill())
+		}
+		spacer(px(MENU_ITEM_PAD))
+	}
+	if u.menu_focus_new && u.menu_open && enabled && b.key != 0 {
 		u.menu_focus_new = false
 		u.focus = b.key
 		u.focus_visible = true
@@ -486,10 +521,22 @@ menu_item :: proc(id: string) -> Signal {
 }
 
 menu_separator :: proc() {
-	spacer(px(4))
-	set_next_background(MENU_BORDER)
-	box_make("", {.Draw_Background}, fill(), px(1))
-	spacer(px(4))
+	spacer(px(MENU_PAD))
+	{
+		row("", {}, fill(), px(1)).pad.x = MENU_ITEM_PAD
+		set_next_background(MENU_LINE)
+		box_make("", {.Draw_Background}, fill(), px(1))
+	}
+	spacer(px(MENU_PAD))
+}
+
+// menu_heading names what's under it in a menu.
+menu_heading :: proc(s: string) {
+	set_next_font(.Semibold)
+	set_next_font_size(11)
+	set_next_text_color({1, 1, 1, 0.45})
+	set_next_text_pad(MENU_ITEM_PAD)
+	label(s, fill(), px(24))
 }
 
 // tooltip shows text in a box under sig's box, or above it when there's

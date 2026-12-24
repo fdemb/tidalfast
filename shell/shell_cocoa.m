@@ -925,6 +925,9 @@ static void update_display_link(void) {
 // And its own:
 //
 //   size=w,h            make the window's content w by h points
+//   move=x,y            the mouse to x, y in points from the content's top left
+//   click=x,y           a left click there
+//   rclick=x,y          a right click there
 //   menu=title          the menu bar's item with that title, as clicking it does
 //   hide, unhide        hide the app and show it again, as Cmd-H and clicking its Dock icon do
 
@@ -998,6 +1001,32 @@ static NSRange test_range(NSString *arg, NSString **text) {
   return NSMakeRange((NSUInteger)[parts[0] integerValue], (NSUInteger)[parts[1] integerValue]);
 }
 
+// test_mouse sends the view the mouse at x, y in points from the content's top
+// left, and with click or rclick a press and a release there.
+static void test_mouse(NSString *command, NSPoint at) {
+  Metal_View *view = (Metal_View *)g_view;
+  NSPoint p = [view convertPoint:at toView:nil];
+  NSEvent * (^event)(NSEventType) = ^(NSEventType type) {
+    return [NSEvent mouseEventWithType:type
+                              location:p
+                         modifierFlags:0
+                             timestamp:NSProcessInfo.processInfo.systemUptime
+                          windowNumber:g_window.windowNumber
+                               context:nil
+                           eventNumber:0
+                            clickCount:1
+                              pressure:0];
+  };
+  [view mouseMoved:event(NSEventTypeMouseMoved)];
+  if ([command isEqualToString:@"click"]) {
+    [view mouseDown:event(NSEventTypeLeftMouseDown)];
+    [view mouseUp:event(NSEventTypeLeftMouseUp)];
+  } else if ([command isEqualToString:@"rclick"]) {
+    [view rightMouseDown:event(NSEventTypeRightMouseDown)];
+    [view rightMouseUp:event(NSEventTypeRightMouseUp)];
+  }
+}
+
 bool os_test_step(const char *command_utf8, char *arg_utf8) {
   NSString *command = @(command_utf8), *arg = @(arg_utf8) ?: @"";
   Metal_View *view = (Metal_View *)g_view;
@@ -1032,6 +1061,13 @@ bool os_test_step(const char *command_utf8, char *arg_utf8) {
       return true;
     }
     [g_window setContentSize:NSMakeSize(w, h)];
+  } else if ([command isEqualToString:@"move"] || [command isEqualToString:@"click"] || [command isEqualToString:@"rclick"]) {
+    NSArray *xy = [arg componentsSeparatedByString:@","];
+    if (xy.count != 2) {
+      fprintf(stderr, "shell: test: %s wants x,y\n", command_utf8);
+      return true;
+    }
+    test_mouse(command, NSMakePoint([xy[0] doubleValue], [xy[1] doubleValue]));
   } else if ([command isEqualToString:@"menu"]) {
     test_menu(arg);
   } else if ([command isEqualToString:@"hide"]) {

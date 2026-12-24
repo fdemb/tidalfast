@@ -74,6 +74,13 @@ FOUND_COVER := [Search_Tab]cover.Kind {
 	.Playlists = .Playlist,
 }
 
+FOUND_SOURCE := [Search_Tab]Source {
+	.Songs     = .None,
+	.Albums    = .Album,
+	.Artists   = .Artist,
+	.Playlists = .Playlist,
+}
+
 Found_Lists :: struct {
 	albums, artists, playlists: []Found,
 }
@@ -753,8 +760,12 @@ draw_found_list :: proc(s: ^State, w, h: f32) {
 			row_highlight(LIST_ROWS, false)
 			row := ui.row(fmt.tprintf("##found%d", i), {.Clickable, .Draw_Background, .Draw_Hot_Effects, .Instant_Hover}, ui.fill(), ui.px(TRACK_ROW_H))
 			ui.accessible(row, .Row, fmt.tprintf("%s, %s", f.name, f.subtitle))
+			source := FOUND_SOURCE[tab]
 			if ui.signal(row).clicked {
-				open_found(s, tab, f)
+				open_card(s, source, f)
+			}
+			defer if ui.right_clicked_in(row) {
+				open_found_menu(s, source, f)
 			}
 			ui.spacer(ui.px(16))
 			kind := FOUND_COVER[tab]
@@ -779,45 +790,6 @@ draw_found_list :: proc(s: ^State, w, h: f32) {
 		}
 	}
 	draw_pinned_header(s, list, head, {}, {}, headings = false)
-}
-
-// open_found opens a found album, artist or playlist once the frame is
-// done. With the fake data an album's or artist's id is one of its rows,
-// and a playlist's is its sidebar entry.
-@(private = "file")
-open_found :: proc(s: ^State, tab: Search_Tab, f: Found) {
-	if tab == .Playlists {
-		open_playlist(s, f)
-		return
-	}
-	p := List_Place {
-		name  = small(f.name),
-		image = small(f.image),
-		hint  = f.tracks,
-	}
-	#partial switch tab {
-	case .Albums:
-		p.source = .Album
-		p.id = small(fmt.tprint(f.id))
-	case .Artists:
-		p.source = .Artist
-		p.id = small(fmt.tprint(f.id))
-		p.hint = 0
-	}
-	if s.data.fake {
-		p.index = int(f.id)
-	}
-	pending_set(s, p)
-}
-
-// open_playlist opens a found playlist once the frame is done. The fake
-// data's id is its sidebar entry.
-open_playlist :: proc(s: ^State, f: Found) {
-	if s.data.fake {
-		pending_set(s, Playlist_Place{index = int(f.id)})
-		return
-	}
-	pending_set(s, List_Place{source = .Playlist, id = small(f.uuid), name = small(f.name), image = small(f.image), hint = f.tracks})
 }
 
 // view_cover is the cover the list header shows, if any.

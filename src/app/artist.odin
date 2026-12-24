@@ -130,17 +130,9 @@ artist_link :: proc(id: i64) -> string {
 }
 
 // open_card opens an album, an artist's page or a playlist once the frame
-// is done. With the fake data a card's id is a row of that album or
-// artist, or a playlist's sidebar entry.
+// is done.
 open_card :: proc(s: ^State, source: Source, f: Found) {
-	#partial switch source {
-	case .Artist:
-		open_artist(s, f.id, f.name, int(f.id))
-	case .Playlist:
-		open_playlist(s, f)
-	case:
-		open_album(s, f.id, f.name, f.image, int(f.id))
-	}
+	open_place(s, found_place(s, source, f))
 }
 
 // Drawing
@@ -341,7 +333,10 @@ draw_artist_hero :: proc(s: ^State, page: ^Artist_Page, main_w, content_w: f32) 
 	lines := artist_bio_lines(s, page, min(content_w, BIO_W) - 2 * CARD_PAD - 48)
 	shown := len(lines) if page.bio.open else min(len(lines), BIO_LINES)
 	hero_h := HERO_H + f32(max(shown - BIO_LINES, 0)) * BIO_LINE_H + nav_reserve(s)
-	ui.column("hero", {.Clip}, ui.fill(), ui.px(hero_h))
+	hero := ui.column("hero", {.Clip}, ui.fill(), ui.px(hero_h))
+	defer if ui.right_clicked_in(hero) {
+		ui.open_menu_at_click("artist_menu")
+	}
 	hero_background(s, page, main_w, hero_h)
 	ui.spacer(ui.fill())
 	{
@@ -513,21 +508,23 @@ draw_artist_actions :: proc(s: ^State, p: ^List_Place, page: ^Artist_Page) {
 
 @(private = "file")
 draw_artist_menu :: proc(s: ^State, p: ^List_Place, page: ^Artist_Page) {
-	if ui.menu("artist_menu") {
+	if ui.menu("artist_menu", MENU_W) {
 		ui.text_style(.Regular, 13, TEXT)
 		playable := row_playable(s, 0)
-		if ui.menu_item("Play").clicked && playable {
+		if ui.menu_item("Play", text.ICON_PLAY_BOLD, playable).clicked {
 			pending_set(s, Play_Row{order = .In_Order})
 		}
-		if ui.menu_item("Shuffle").clicked && playable {
+		if ui.menu_item("Shuffle", text.ICON_SHUFFLE, playable).clicked {
 			pending_set(s, Play_Row{order = .Shuffled})
 		}
-		if ui.menu_item("Show all top tracks").clicked {
+		ui.menu_separator()
+		if ui.menu_item("Show all top tracks", text.ICON_PLAYLIST).clicked {
 			pending_set(s, artist_view_place(p^, Artist_Top_Tracks{}))
 		}
+		follow_item(s, page.id)
 		if !s.data.fake {
 			ui.menu_separator()
-			if ui.menu_item("Copy artist link").clicked {
+			if ui.menu_item("Copy artist link", text.ICON_LINK).clicked {
 				ui.copy_to_clipboard(artist_link(page.id))
 				set_status(s, .Copied_Page, -1)
 			}

@@ -261,7 +261,7 @@ greeting :: proc() -> string {
 
 // draw_shortcuts is the sidebar's first HOME_SHORTCUTS entries as tiles,
 // four to a row in a wide column and two in a narrow one. A click opens
-// the entry. The tiles share a keyed parent, so the arrows move through
+// the entry, a right click its menu. The tiles share a keyed parent, so the arrows move through
 // them as a grid.
 @(private = "file")
 draw_shortcuts :: proc(s: ^State, width: f32) {
@@ -284,8 +284,12 @@ draw_shortcuts :: proc(s: ^State, width: f32) {
 			if i > first {
 				ui.spacer(ui.px(SHORTCUT_GAP))
 			}
-			if shortcut(s, i, tile_w).clicked {
+			sig := shortcut(s, i, tile_w)
+			if sig.clicked {
 				pending_set(s, Playlist_Place{index = i})
+			}
+			if sig.right_clicked {
+				open_entry_menu(s, i)
 			}
 		}
 	}

@@ -48,7 +48,7 @@ text_field :: proc(id: string, f: ^Text_Field, placeholder: string, width: Size,
 	if focus {
 		focus_text_field(b, f)
 	}
-	focused := b.key != 0 && u.focus == b.key
+	focused := field_focused(u, b)
 	sig.focused = focused
 	if focused {
 		b.border_color = ACCENT
@@ -137,7 +137,7 @@ text_field :: proc(id: string, f: ^Text_Field, placeholder: string, width: Size,
 	if !live && u.focus == b.key {
 		u.focus = 0
 	}
-	focused = b.key != 0 && u.focus == b.key
+	focused = field_focused(u, b)
 	sig.focused = focused
 	if !focused {
 		field_unmark(f)
@@ -183,7 +183,20 @@ text_field :: proc(id: string, f: ^Text_Field, placeholder: string, width: Size,
 	accessible(b, .Text_Field, placeholder, shown)
 	field_draw(u, b, f, lay, placeholder, shown, focused, caret, height, inset)
 
-	if focused {
+	if s.right_clicked && b.key != 0 {
+		field_unmark(f)
+		u.field_menu = b.key
+		open_menu_at_click(FIELD_MENU)
+	}
+	if u.field_menu == b.key && b.key != 0 {
+		if field_menu(u, f, &sig) {
+			sig.changed ||= field_text(f) != shown
+			f.blink_start = u.time
+			u.animating = true // this frame drew the old text
+		}
+	}
+
+	if u.focus == b.key && focused {
 		line_h := field_line_height(u, font, size)
 		ty := (height - line_h) / 2
 		cx, cw := caret, f32(0)
@@ -243,6 +256,46 @@ focus_text_field :: proc(b: ^Box, f: ^Text_Field) {
 	f.blink_start = u.time
 	f.had_focus = true
 	u.animating = true
+}
+
+// field_focused says whether b has the focus, or gets it back when its own
+// menu closes. It keeps its caret and selection meanwhile.
+@(private)
+field_focused :: proc(u: ^State, b: ^Box) -> bool {
+	if b.key == 0 {
+		return false
+	}
+	return u.focus == b.key || (u.menu_saved == b.key && u.field_menu == b.key && menu_is_open(FIELD_MENU))
+}
+
+@(private)
+FIELD_MENU :: "field_menu"
+
+// field_menu is a text field's right-click menu. Its items do what their
+// keys do. It returns whether one was clicked.
+@(private)
+field_menu :: proc(u: ^State, f: ^Text_Field, sig: ^Field_Signal) -> (used: bool) {
+	lo, hi := field_selection(f)
+	code: platform.Key
+	if menu(FIELD_MENU, 180) {
+		if menu_item("Cut", text.ICON_SCISSORS, lo != hi).clicked {
+			code, used = .X, true
+		}
+		if menu_item("Copy", text.ICON_COPY, lo != hi).clicked {
+			code, used = .C, true
+		}
+		if menu_item("Paste", text.ICON_CLIPBOARD).clicked {
+			code, used = .V, true
+		}
+		menu_separator()
+		if menu_item("Select all", text.ICON_SELECT_ALL, f.len > 0).clicked {
+			code, used = .A, true
+		}
+	}
+	if used {
+		field_key(u, f, {code = code, modifiers = {PRIMARY}}, sig)
+	}
+	return
 }
 
 // field_key applies one key press, reporting whether the field used it and

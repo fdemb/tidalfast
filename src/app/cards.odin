@@ -114,9 +114,8 @@ card_row :: proc(s: ^State, id, title: string, items: []Found, source: Source, w
 	ui.parent(view)
 	first := int(view.view_off.x / CARD_PITCH) - 1
 	last := int(math.ceil((view.view_off.x + view_w) / CARD_PITCH)) + 1
-	kind := card_cover(source)
 	for i in 0 ..< n {
-		if card(s, i, items[i], kind, i >= first && i < last).clicked {
+		if card(s, i, items[i], source, i >= first && i < last).clicked {
 			sig.clicked = i
 		}
 		if i < n - 1 {
@@ -139,16 +138,22 @@ card_cover :: proc(source: Source) -> cover.Kind {
 }
 
 // card is one cover with its title and subtitle under it. Without filled
-// it's an empty box of the same size with the same name.
+// it's an empty box of the same size with the same name. A right click opens
+// its menu.
 @(private = "file")
-card :: proc(s: ^State, i: int, f: Found, kind: cover.Kind, filled: bool) -> ui.Signal {
+card :: proc(s: ^State, i: int, f: Found, source: Source, filled: bool) -> ui.Signal {
 	ui.set_next_radius(8)
 	row_highlight(LIST_ROWS, false)
 	b := ui.column(fmt.tprintf("##card%d", i), {.Clickable, .Focusable, .Draw_Background, .Draw_Hot_Effects, .Instant_Hover}, ui.px(CARD_W), ui.px(CARD_H))
 	ui.accessible(b, .Button, f.name if f.subtitle == "" else fmt.tprintf("%s, %s", f.name, f.subtitle))
+	sig := ui.signal(b)
 	if !filled {
-		return ui.signal(b)
+		return sig
 	}
+	if sig.right_clicked {
+		open_found_menu(s, source, f)
+	}
+	kind := card_cover(source)
 	round := kind == .Artist
 	ui.spacer(ui.px(CARD_PAD))
 	{
@@ -163,7 +168,7 @@ card :: proc(s: ^State, i: int, f: Found, kind: cover.Kind, filled: bool) -> ui.
 	ui.label(f.name, ui.fill(), ui.px(20))
 	ui.text_style(.Regular, 12, SECONDARY)
 	ui.label(f.subtitle, ui.fill(), ui.px(18))
-	return ui.signal(b)
+	return sig
 }
 
 // card_grid lays items out in rows in a view width wide and height tall
@@ -174,7 +179,6 @@ card_grid :: proc(s: ^State, id, title: string, items: []Found, source: Source, 
 	cols := max(int((width + CARD_GAP) / CARD_PITCH), 1)
 	n := len(items)
 	row_h := f32(CARD_H + GRID_ROW_GAP)
-	kind := card_cover(source)
 	view := ui.scroll_view(id, ui.px(width), ui.px(height), inset_end = bar_inset(s), bar_top = window_bar_top(s))
 	history_scroll(s, view)
 	ui.accessible(view, .List, title)
@@ -184,7 +188,7 @@ card_grid :: proc(s: ^State, id, title: string, items: []Found, source: Source, 
 		// view's, whatever row a resize puts it in.
 		ui.row("", {}, ui.fill(), ui.px(row_h))
 		for i in r * cols ..< min((r + 1) * cols, n) {
-			if card(s, i, items[i], kind, true).clicked {
+			if card(s, i, items[i], source, true).clicked {
 				clicked = i
 			}
 			ui.spacer(ui.px(CARD_GAP))

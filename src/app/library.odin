@@ -112,20 +112,24 @@ Library :: struct {
 	menu_row:      int, // the row the context menu is for
 	menu_track:    i64, // row_key of menu_row when the menu opened
 	menu_list:     u64, // list_gen when the menu opened
+	item_menu:     Item_Menu,
+	playing_menu:  [2]int, // playing_menu_key when the playing track's menu opened
 	list_gen:      u32, // goes up when a sidebar entry or another list opens
 	scrolled_gen:  u32, // the list_gen the track list's scroll offset is for
 	drop_target:   int, // the playlist under a dragged row this frame, -1 for none
 	status:        Status,
 	status_track:  int,
 	status_list:   int,
+	status_name:   Small, // with .Copied_Item
 	top_row:       int, // the first row in view, last frame
 	top_offset:    f32, // how far it was scrolled past
 	anchor_row:    int, // scroll this row to the top, -1 for none; see rows_moved
 	anchor_offset: f32,
 	songs:         Songs_Total, // list_songs's sum, for the header
 	nav_float:     f32, // this frame's shadow under Back and Forward, 0 to 1 (nav_float)
-	play_waiting:  bool, // a double-clicked playlist plays once it can
+	play_waiting:  bool, // the list Play_Place opened plays once it can
 	play_gen:      u32, // its list_gen
+	play_order:    Play_Order,
 	reveal:        Reveal,
 	table_shown:   bool, // the last frame had the track list
 }
@@ -143,6 +147,7 @@ Status :: enum u8 {
 	Added,
 	Copied,
 	Copied_Page, // the link to the open artist, album or playlist
+	Copied_Item, // the link to status_name, from a menu
 	Adding,
 	Already_In,
 	Add_Failed,
@@ -270,6 +275,8 @@ draw_library :: proc(s: ^State, w, h: f32) {
 	}
 	draw_toast(s, w, h - status_bar_h(s) - (0 if s.blur_reference else PLAYER_BAR_H))
 	draw_track_menu(s)
+	draw_item_menu(s)
+	draw_playing_menu(s)
 	draw_drag_ghost(s)
 	library_shortcuts(s)
 }
@@ -490,7 +497,10 @@ draw_playlist_row :: proc(s: ^State, i: int) {
 		pending_set(s, Playlist_Place{index = i})
 	}
 	if sig.double_clicked {
-		pending_set(s, Play_Playlist{index = i})
+		pending_set(s, Play_Place{Playlist_Place{index = i}, .Keep})
+	}
+	if sig.right_clicked {
+		open_entry_menu(s, i)
 	}
 	ui.spacer(ui.px(8))
 	cover_art(s, .Playlist, entry.image, entry.seed, PLAYLIST_COVER, ui.px(PLAYLIST_COVER), radius = 6)
@@ -794,7 +804,7 @@ track_row :: proc(s: ^State, i: int, cols: Track_Columns) {
 		play(s, i)
 	}
 	if sig.right_clicked {
-		open_track_menu(s, i, ui.mouse())
+		open_track_menu(s, i, ui.right_click_pos())
 	}
 	if sig.dragging {
 		ui.drag_begin(u64(i))
@@ -904,7 +914,7 @@ row_link :: proc(s: ^State, i: int, sig: ui.Signal) -> bool {
 		s.library.selected = i
 	}
 	if sig.right_clicked {
-		open_track_menu(s, i, ui.mouse())
+		open_track_menu(s, i, ui.right_click_pos())
 	}
 	if sig.dragging {
 		ui.drag_begin(u64(i))
@@ -1050,32 +1060,19 @@ draw_track_menu :: proc(s: ^State) {
 		ui.close_menu()
 	}
 	row := view_row(s, i)
-	if ui.menu("track_menu") {
+	if ui.menu("track_menu", MENU_W) {
 		ui.text_style(.Regular, 13, TEXT)
-		if ui.menu_item("Play").clicked && i >= 0 {
+		if ui.menu_item("Play", text.ICON_PLAY_BOLD, row_playable(s, i)).clicked {
 			pending_set(s, Play_Row{index = i})
 		}
-		fake := s.data.fake
-		if row != nil && (fake || row.album_id != 0 || first_artist(row.artists) != 0) {
+		if row == nil {
+			return
+		}
+		like_item(s, row_key(s, i))
+		go_to_items(s, row.album, row.album_id, row.cover, row.artist, row.artists, fake_row_index(s, i))
+		if row.id > 0 {
 			ui.menu_separator()
-		}
-		if row != nil && (fake || row.album_id != 0) && ui.menu_item("Go to album").clicked {
-			go_to_album(s, i)
-		}
-		if row != nil && (fake || len(row.artists) == 1) && ui.menu_item("Go to artist").clicked {
-			go_to_artist(s, i)
-		}
-		// A song by several artists offers each of them.
-		if row != nil && len(row.artists) > 1 {
-			for a, k in row.artists {
-				if a.id != 0 && ui.menu_item(fmt.tprintf("Go to %s###artist%d", artist_name(row.artist, a), k)).clicked {
-					go_to_artist(s, i, k)
-				}
-			}
-		}
-		if row != nil && row.id > 0 {
-			ui.menu_separator()
-			if ui.menu_item("Copy song link").clicked {
+			if ui.menu_item("Copy song link", text.ICON_LINK).clicked {
 				ui.copy_to_clipboard(track_link(row.id))
 				set_status(s, .Copied, i)
 			}
@@ -1129,7 +1126,10 @@ draw_player_bar :: proc(s: ^State, w, h: f32) {
 
 	item := playback_item(s)
 	{
-		ui.row("now_playing", {}, ui.px(title_width), ui.fill())
+		area := ui.row("now_playing", {}, ui.px(title_width), ui.fill())
+		defer if item != nil && ui.right_clicked_in(area) {
+			open_playing_menu(s)
+		}
 		title := "Nothing playing"
 		if item != nil {
 			title = item.title
@@ -1148,13 +1148,7 @@ draw_player_bar :: proc(s: ^State, w, h: f32) {
 				open_album(s, item.album_id, item.album, item.cover, item.row)
 			}
 			ui.spacer(ui.px(4))
-			pb := &s.playback
-			playing := i64(0)
-			if pb.fake {
-				playing = i64(item.row)
-			} else if pb.index < len(pb.entries) {
-				playing = pb.entries[pb.index].id
-			}
+			playing := playing_track(s)
 			liked := liked_has(&s.data, playing)
 			ui.radius(6)
 			if heart_button("heart_bar", liked, "Unlike" if liked else "Like", SECONDARY, 1, 20).clicked {
@@ -1504,7 +1498,7 @@ show_volume_bypass :: proc(s: ^State) {
 
 compact_volume :: proc(s: ^State, anchor: [2]f32) {
 	MENU :: "volume_menu"
-	WIDTH :: 196 + VOLUME_H
+	WIDTH :: 206 + VOLUME_H
 	ui.radius(VOLUME_BUTTON / 2)
 	color := ACCENT if ui.menu_is_open(MENU) else SECONDARY
 	b, sig := icon_button("volume_button", "", .Icon, "Volume", color, 1, VOLUME_BUTTON, {.Focusable, .Scroll_Adjust}, 18)
@@ -1527,12 +1521,13 @@ compact_volume :: proc(s: ^State, anchor: [2]f32) {
 	if ui.menu(MENU, WIDTH) {
 		// Give the controls their own focus group so arrow keys adjust volume.
 		ui.row("volume_controls", {}, ui.fill(), ui.px(VOLUME_H))
-		ui.spacer(ui.px(10))
+		ui.spacer(ui.px(6))
 		volume_controls(s, VOLUME_H, 128)
 		ui.spacer(ui.px(8))
 		ui.text_style(.Medium, 12, TEXT)
 		ui.set_next_text_align(.Right)
 		ui.label(volume_percent(s), ui.px(40), ui.fill())
+		ui.spacer(ui.px(ui.MENU_ITEM_PAD))
 	}
 	b.label = volume_icon(s.settings.volume)
 }
@@ -1642,6 +1637,9 @@ status_text :: proc(s: ^State) -> string {
 	if lib.status == .Copied_Page {
 		return fmt.tprintf("Copied the link to %s", view_title(s))
 	}
+	if lib.status == .Copied_Item {
+		return fmt.tprintf("Copied the link to %s", small_str(&lib.status_name))
+	}
 	t := view_row(s, lib.status_track)
 	if lib.status == .None || t == nil {
 		return ""
@@ -1658,7 +1656,7 @@ status_text :: proc(s: ^State) -> string {
 		return fmt.tprintf("Couldn't add %s to %s", t.title, sidebar_entry(s, lib.status_list).name)
 	case .Copied:
 		return fmt.tprintf("Copied the link to %s", t.title)
-	case .Copied_Page:
+	case .Copied_Page, .Copied_Item:
 	}
 	return ""
 }
@@ -1672,7 +1670,7 @@ status_text :: proc(s: ^State) -> string {
 // The last one asked for in a frame wins.
 Pending :: union {
 	Playlist_Place,
-	Play_Playlist,
+	Play_Place,
 	List_Place,
 	Home_Place,
 	Settings_Place,
@@ -1688,10 +1686,13 @@ Pending :: union {
 
 Close_Search :: struct {}
 
-// Play_Playlist is a double-click on sidebar entry index: open it, then play
-// it from the top once its first song has come (play_when_ready).
-Play_Playlist :: struct {
-	index: int,
+// Play_Place is a double-click on a sidebar entry, or Play or Shuffle in a
+// menu: open place, then play it once its first song has come
+// (play_when_ready). With .Keep it plays from the top, or with shuffle on
+// from any row.
+Play_Place :: struct {
+	place: Place,
+	order: Play_Order,
 }
 
 // Search_Now is Return in the search field: search for query at once.
@@ -1760,8 +1761,8 @@ pending_set :: proc(s: ^State, p: Pending) {
 	s.pending = p
 }
 
-// pending_apply does what the last frame asked for, and plays a
-// double-clicked playlist whose first song has come since. Run it after
+// pending_apply does what the last frame asked for, and plays a list
+// Play_Place opened whose first song has come since. Run it after
 // the frame is drawn; it returns true when it changed something worth a
 // frame.
 pending_apply :: proc(s: ^State) -> bool {
@@ -1769,8 +1770,8 @@ pending_apply :: proc(s: ^State) -> bool {
 	return apply_pending(s) || played
 }
 
-// play_when_ready plays the open list from the top, keeping shuffle as it
-// is, when it's a double-clicked playlist and its first song can play.
+// play_when_ready plays the open list in the order Play_Place asked for,
+// when that opened it and its first song can play.
 // Opening another list drops the wait.
 play_when_ready :: proc(s: ^State) -> bool {
 	lib := &s.library
@@ -1785,7 +1786,11 @@ play_when_ready :: proc(s: ^State) -> bool {
 		return false
 	}
 	lib.play_waiting = false
-	return play_ordered(s, {order = .Shuffled if s.settings.shuffle else .In_Order})
+	order := lib.play_order
+	if order == .Keep {
+		order = .Shuffled if s.settings.shuffle else .In_Order
+	}
+	return play_ordered(s, {order = order})
 }
 
 @(private = "file")
@@ -1806,13 +1811,24 @@ apply_pending :: proc(s: ^State) -> bool {
 	case Playlist_Place:
 		history_visit(s, p)
 		place_go(s, p)
-	case Play_Playlist:
-		if !playlist_showing(s, p.index) {
-			place := Playlist_Place{index = p.index}
-			history_visit(s, place)
-			place_go(s, place)
+	case Play_Place:
+		place, showing := p.place, false
+		#partial switch &v in place {
+		case Playlist_Place:
+			i := playlist_index(s, &v)
+			if i < 0 {
+				return false // gone from the sidebar since the menu opened
+			}
+			showing = playlist_showing(s, i)
+		case List_Place:
+			showing = list_place_showing(s, &v)
+		}
+		if !showing {
+			history_visit(s, p.place)
+			place_go(s, p.place)
 		}
 		s.library.play_waiting = true
+		s.library.play_order = p.order
 		s.library.play_gen = s.library.list_gen
 		play_when_ready(s)
 	case List_Place:
@@ -1855,6 +1871,15 @@ apply_pending :: proc(s: ^State) -> bool {
 	}
 	ui.data_changed()
 	return true
+}
+
+// list_place_showing says whether p is where the History is and its list is
+// the open one, so playing it needn't load it again. The fake data's lists
+// load at once, so there it's always false.
+@(private = "file")
+list_place_showing :: proc(s: ^State, p: ^List_Place) -> bool {
+	h, v := &s.history, &s.data.view
+	return h.count > 0 && !s.data.fake && same_place(h.places[h.at], p^) && v.source == p.source && small_str(&v.id) == small_str(&p.id)
 }
 
 // history_step goes by places back or forward from history_from. A search
@@ -1933,7 +1958,7 @@ history_visit :: proc(s: ^State, p: Place) {
 	}
 	h.restore = nil
 	p := p
-	if entry, ok := p.(Playlist_Place); ok {
+	if entry, ok := p.(Playlist_Place); ok && entry.id.len == 0 {
 		p = playlist_place(s, entry.index)
 	}
 	now := h.places[h.at]

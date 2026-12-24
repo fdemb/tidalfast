@@ -90,6 +90,17 @@ ICON_GEAR :: "\ue270" // Icon
 ICON_CARET_UP_DOWN :: "\ue140" // Icon
 ICON_SIGN_OUT :: "\ue42a" // Icon
 ICON_USER :: "\ue4c2" // Icon
+ICON_PLAY_BOLD :: "\ue3d0" // Icon
+ICON_VINYL :: "\uecac" // Icon
+ICON_LINK :: "\ue2e2" // Icon
+ICON_USER_PLUS :: "\ue4d0" // Icon
+ICON_USER_MINUS :: "\ue4ce" // Icon
+ICON_PLAYLIST :: "\ue6aa" // Icon
+ICON_ARROW_RIGHT :: "\ue06c" // Icon
+ICON_SCISSORS :: "\ueae0" // Icon
+ICON_COPY :: "\ue1ca" // Icon
+ICON_CLIPBOARD :: "\ue198" // Icon
+ICON_SELECT_ALL :: "\ue746" // Icon
 
 MAX_FACES :: 32 // also kb_text_shape's font stack limit
 FALLBACK_CAPACITY :: 256 // to start with; it doubles when three quarters full
