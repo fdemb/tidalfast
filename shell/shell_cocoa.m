@@ -698,6 +698,7 @@ static Event mouse_event(NSView *view, NSEvent *e, uint32_t kind, uint32_t butto
   ev.dx = e.scrollingDeltaX;
   ev.dy = e.scrollingDeltaY;
   ev.precise = e.hasPreciseScrollingDeltas;
+  ev.inverted = e.isDirectionInvertedFromDevice;
   ev.phase = scroll_phase(e.phase);
   ev.momentum_phase = scroll_phase(e.momentumPhase);
   push_event(ev);

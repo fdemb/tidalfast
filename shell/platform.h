@@ -148,6 +148,7 @@ typedef struct {
   uint8_t repeat;
   uint8_t replace; // replace_start and replace_end are set
   uint8_t media; // Media_Command
+  uint8_t inverted; // EVENT_SCROLL: natural scrolling flipped dx and dy from the device's direction
   uint32_t text_offset; // EVENT_TEXT, EVENT_MARKED_TEXT: bytes into Frame_Input.text
   uint32_t text_length;
   int32_t replace_start; // bytes of the field's text
@@ -156,7 +157,7 @@ typedef struct {
   int32_t select_end;
   uint64_t target; // EVENT_ACCESS_*: the node's id
 } Event;
-_Static_assert(sizeof(Event) == 88, "Event size must match platform.odin");
+_Static_assert(sizeof(Event) == 96, "Event size must match platform.odin");
 
 typedef struct {
   uint8_t *persistent;

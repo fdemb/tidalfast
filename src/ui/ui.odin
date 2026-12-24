@@ -289,7 +289,7 @@ State :: struct {
 	scroll_latch:   [2]Key, // the scroll views a trackpad gesture started over
 	scroll_key:     [2]Key, // this frame's scroll goes to these boxes
 	scroll:         [2]f32, // points, this frame
-	scroll_direct_y: f32, // vertical scroll without momentum
+	scroll_direct_y: f32, // vertical scroll without momentum, positive when the device moved up
 	scroll_precise: [2]f32, // the part of scroll from trackpads, applied without easing
 	gesture:        Gesture, // the trackpad gesture, for stretch_view
 	focus:          Key,
@@ -679,7 +679,7 @@ process_events :: proc(u: ^State, events: []platform.Event, text_bytes: []u8) {
 			gesture_event(&u.gesture, e, d)
 			u.scroll += d
 			if e.momentum_phase == .None {
-				u.scroll_direct_y += d.y
+				u.scroll_direct_y += -d.y if e.inverted else d.y
 			}
 			if e.precise {
 				u.scroll_precise += d

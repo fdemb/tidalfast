@@ -56,6 +56,7 @@ static bool coalesce(Event *last, Event e) {
   }
   if (e.kind == EVENT_SCROLL && last->phase == e.phase && last->momentum_phase == e.momentum_phase &&
       continuous_phase(e.phase) && continuous_phase(e.momentum_phase) && last->precise == e.precise &&
+      last->inverted == e.inverted &&
       last->modifiers == e.modifiers) {
     e.dx += last->dx;
     e.dy += last->dy;

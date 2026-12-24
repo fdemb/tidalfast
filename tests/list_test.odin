@@ -627,6 +627,9 @@ scroll_adjusts_only_the_target_volume_without_momentum :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.settings.volume, level)
 	library_frame(t, s, &f, {kind = .Mouse_Move, x = 420, y = 250}, {kind = .Scroll, x = 420, y = 250, dy = -1})
 	testing.expect_value(t, s.settings.volume, level)
+	// Natural scrolling flips the deltas, but up on the device is still louder.
+	library_frame(t, s, &f, {kind = .Mouse_Move, x = x, y = y}, {kind = .Scroll, x = x, y = y, dy = -1, inverted = true})
+	testing.expect(t, s.settings.volume > level)
 	f.size.x = 480
 	library_frame(t, s, &f)
 	r = find_box(s.ui.root, "volume_button").rect

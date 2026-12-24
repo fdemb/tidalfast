@@ -811,6 +811,7 @@ static struct {
   uint32_t source;
   uint32_t time; // the compositor's ms, of the last axis or stop
   bool has_source, has_axis, stop;
+  bool inverted; // natural scrolling flipped the vertical axis
   int32_t value120_x, value120_y;
   bool fingers; // a finger scroll is under way
 } g_axis;
@@ -834,6 +835,7 @@ static void scroll_event(float dx, float dy, bool precise, uint32_t phase, uint3
       .dx = dx,
       .dy = dy,
       .precise = precise,
+      .inverted = g_axis.inverted,
       .phase = phase,
       .momentum_phase = momentum,
   });
@@ -884,7 +886,9 @@ static void pointer_axis_value120(void *data, struct wl_pointer *p, uint32_t axi
   else g_axis.value120_x -= value120;
 }
 
-static void pointer_axis_relative_direction(void *data, struct wl_pointer *p, uint32_t axis, uint32_t direction) {}
+static void pointer_axis_relative_direction(void *data, struct wl_pointer *p, uint32_t axis, uint32_t direction) {
+  if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) g_axis.inverted = direction == WL_POINTER_AXIS_RELATIVE_DIRECTION_INVERTED;
+}
 
 static void pointer_frame(void *data, struct wl_pointer *p) {
   if (g_pointer_surface && g_pointer_surface != g_surface) {

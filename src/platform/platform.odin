@@ -120,6 +120,7 @@ Event :: struct {
 	repeat:         b8,
 	replace:        b8, // Text, Marked_Text: replace_start and replace_end are set
 	media:          Media_Command,
+	inverted:       b8, // Scroll: natural scrolling flipped dx and dy from the device's direction
 	text_offset:    u32, // Text, Marked_Text: the text is Frame_Input.text[text_offset:][:text_length], UTF-8
 	text_length:    u32,
 	replace_start:  i32, // bytes of the field's text
@@ -128,7 +129,7 @@ Event :: struct {
 	select_end:     i32,
 	target:         u64, // Access_Press, Access_Focus: the node's id
 }
-#assert(size_of(Event) == 88)
+#assert(size_of(Event) == 96)
 
 // Memory the shell allocates once and passes to every app call. All app
 // state goes in it. Both blocks start zeroed.
