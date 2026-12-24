@@ -1057,7 +1057,7 @@ track_menu_row :: proc(s: ^State) -> int {
 draw_track_menu :: proc(s: ^State) {
 	i := track_menu_row(s)
 	if i < 0 && ui.menu_is_open("track_menu") {
-		ui.close_menu()
+		ui.close_menu(at_once = true)
 	}
 	row := view_row(s, i)
 	if ui.menu("track_menu", MENU_W) {

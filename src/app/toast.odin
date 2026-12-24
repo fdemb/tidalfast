@@ -102,7 +102,7 @@ draw_toast :: proc(s: ^State, w, bottom: f32) {
 	b.label = label
 	b.open_t = ui.approach(&s.ui, b.open_t, 1 if shown else 0, 1 - math.exp(-s.ui.dt * 20), 0.01)
 	b.opacity = b.open_t
-	b.fixed_pos = {math.floor((w - width) / 2), bottom - TOAST_GAP - 44 + (1 - b.open_t) * 8}
+	b.fixed_pos = {math.floor((w - width) / 2), ui.on_pixel(&s.ui, bottom - TOAST_GAP - 44 + (1 - b.open_t) * 8)}
 	ui.accessible(b, .Static_Text, b.label)
 	if ui.signal(b).clicked {
 		toast.dismissed = true

@@ -15,6 +15,10 @@ MENU_PAD :: 5 // between the panel's edge and its items
 MENU_ITEM_H :: 30
 MENU_ITEM_PAD :: 9 // between an item's ends and what's in it
 MENU_ICON :: 16
+MENU_SLIDE :: 6 // points an opening menu moves away from where it was opened
+MENU_SLIDE_TIME :: 0.16 // seconds that takes
+MENU_FADE_IN :: 0.07 // shorter than the slide, so what's under it doesn't show through for long
+MENU_FADE_OUT :: 0.1
 
 TOOLTIP_H :: 26
 TOOLTIP_GAP :: 6 // between a tooltip and its box
@@ -390,13 +394,21 @@ open_menu :: proc(id: string, pos: [2]f32, up := false) {
 	u.menu_open = true
 	u.menu_pos = pos
 	u.menu_up = up
+	u.menu_cut = false
+	// One still open or fading out somewhere else starts over here.
+	if b := box_lookup(u, u.menu); b != nil {
+		b.open_t, b.slide_t = 0, 0
+	}
 	u.menu_focus_new = u.key_click != 0
 	u.menu_lit = 0
 	u.focus = 0
 }
 
-close_menu :: proc() {
+// close_menu closes the open menu, which fades out unless at_once, for when
+// what its items are for has changed.
+close_menu :: proc(at_once := false) {
 	u := ctx
+	u.menu_cut = at_once
 	if u.menu_open {
 		u.menu_lit = u.focus
 		u.focus = u.menu_saved
@@ -438,6 +450,10 @@ menu :: proc(id: string, width: f32 = 220) -> bool {
 	if u.menu == 0 || u.menu != key_from_string(0, id) {
 		return false
 	}
+	if !u.menu_open && u.menu_cut {
+		u.menu = 0
+		return false
+	}
 	push_parent(u.floating_root)
 	style_push()^ = STYLE_DEFAULT
 	// A menu fading out takes no input.
@@ -454,20 +470,26 @@ menu :: proc(id: string, width: f32 = 220) -> bool {
 	b.child_axis = .Y
 	b.pad = MENU_PAD
 	accessible(b, .Menu, "")
-	b.open_t = approach(u, b.open_t, 1 if u.menu_open else 0, 1 - math.exp(-u.dt * 24), 0.01)
+	b.open_t = step_fade(u, b.open_t, u.menu_open, MENU_FADE_IN, MENU_FADE_OUT)
+	if u.menu_open {
+		b.slide_t = step_fade(u, b.slide_t, true, MENU_SLIDE_TIME, MENU_SLIDE_TIME)
+	}
 	u.menu_built = true
 	if !u.menu_open && b.open_t == 0 {
+		b.opacity = 0 // built, but has no place or items any more
 		u.menu = 0
 		floating_end()
 		return false
 	}
 	// Above pos if there's no room below, or if it opened up. It slides
-	// in from pos.
-	b.fixed_pos = u.menu_pos + {0, (1 - b.open_t) * (6 if u.menu_up else -6)}
+	// in from pos, fast and then slower, and fades out where it is.
+	left := 1 - b.slide_t
+	b.fixed_pos = u.menu_pos
+	b.slide = MENU_SLIDE * left * left * left
 	b.keep_in_window = true
 	b.above = u.menu_up
 	b.flip_y = b.fixed_pos.y
-	b.opacity = b.open_t
+	b.opacity = math.smoothstep(f32(0), 1, b.open_t)
 	push_parent(b)
 	return true
 }
@@ -515,7 +537,8 @@ menu_item :: proc(id: string, icon := "", enabled := true, checked: Maybe(bool) 
 	}
 	sig := signal(b)
 	if sig.clicked {
-		close_menu()
+		// At once: what it does can change the menu's items or their page.
+		close_menu(at_once = true)
 	}
 	return sig
 }

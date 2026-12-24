@@ -125,6 +125,7 @@ Box :: struct {
 	hot_fade:        f32, // hot_t's linear progress, before its curve
 	active_t:        f32,
 	focus_t:         f32,
+	slide_t:         f32, // a menu's slide into place as it opens
 	open_t:          f32, // menus and tooltips fading in, a switch sliding (slide)
 
 	using build:     Build,
@@ -144,6 +145,7 @@ Build :: struct {
 	bar_top:                   f32, // a scroll view's top right under something drawn over it, which its scrollbar stays below
 	keep_in_window:            bool, // a floating box moved inside the window once its size is known, see fit_floating
 	flip_y:                    f32, // with keep_in_window, where its bottom goes when it doesn't fit below
+	slide:                     f32, // points fit_floating leaves the box short of its place, toward its anchor or flip_y
 	above:                     bool, // place above the anchor or flip_y even when it fits below
 	anchor:                    ^Box, // a floating box centred under this one, or above it when there's no room below, see fit_floating
 	id:                        string, // as given; must live until end_frame
@@ -325,6 +327,7 @@ State :: struct {
 	menu_open:      bool,
 	menu_pos:       [2]f32,
 	menu_up:        bool, // the menu's bottom goes at menu_pos, see open_menu
+	menu_cut:       bool, // the closed menu goes without fading out
 	field_menu:     Key, // the text field the open field menu is for
 	menu_built:     bool,
 	menu_focus_new: bool, // the first menu item built takes the focus
@@ -1179,6 +1182,7 @@ fit_floating :: proc(u: ^State) {
 	MARGIN :: 8
 	for b := u.floating_root.first; b != nil; b = b.next {
 		pos := [2]f32{b.rect.x, b.rect.y}
+		slide := -b.slide
 		if a := b.anchor; a != nil {
 			pos.x = a.rect.x + (a.rect.w - b.rect.w) / 2 + b.fixed_pos.x
 			pos.y = a.rect.y + a.rect.h + TOOLTIP_GAP
@@ -1189,9 +1193,12 @@ fit_floating :: proc(u: ^State) {
 			continue
 		} else if b.above || pos.y + b.rect.h > u.height - MARGIN {
 			pos.y = b.flip_y - b.rect.h
+			slide = b.slide
 		}
 		pos.x = max(min(pos.x, u.width - b.rect.w - MARGIN), MARGIN)
-		pos.y = max(pos.y, MARGIN)
+		pos.y = max(pos.y, MARGIN) + slide
+		// On whole pixels, for the reason drawn_off gives.
+		pos = {on_pixel(u, pos.x), on_pixel(u, pos.y)}
 		shift_box(b, pos - {b.rect.x, b.rect.y})
 	}
 }
@@ -1403,6 +1410,12 @@ ui_scale :: proc(u: ^State) -> f32 {
 	return u.renderer.scale if u.renderer != nil else 0
 }
 
+// on_pixel rounds v, in points, to a whole pixel of the display.
+on_pixel :: proc(u: ^State, v: f32) -> f32 {
+	scale := ui_scale(u)
+	return math.round(v * scale) / scale if scale > 0 else v
+}
+
 // view_offset is how far layout moves view's content: its scroll offset
 // on whole pixels. A box that stays put in a scroll view sits at it.
 view_offset :: proc(view: ^Box) -> [2]f32 {
@@ -1410,11 +1423,11 @@ view_offset :: proc(view: ^Box) -> [2]f32 {
 	return {drawn_off(view, 0, s), drawn_off(view, 1, s)}
 }
 
-// step_fade moves t toward 1 if on and toward 0 if not, at a constant speed,
-// so a fade that reverses partway takes only as long as the distance back.
+// step_fade moves t toward 1 if on and toward 0 if not, at a constant speed
+// that takes seconds fade_in or fade_out for the whole way, so a fade that reverses partway takes only as long as the distance back.
 @(private)
-step_fade :: proc(u: ^State, t: f32, on: bool) -> f32 {
-	step := u.dt / FADE_IN if on else -u.dt / FADE_OUT
+step_fade :: proc(u: ^State, t: f32, on: bool, fade_in: f32 = FADE_IN, fade_out: f32 = FADE_OUT) -> f32 {
+	step := u.dt / fade_in if on else -u.dt / fade_out
 	next := clamp(t + step, 0, 1)
 	if next != (1 if on else 0) {
 		u.animating = true
