@@ -717,18 +717,26 @@ playback_seek :: proc(s: ^State, seconds: f64) {
 	pb.seek_seconds = at
 }
 
-// playback_set_volume sets the volume, and saves it when save is set, as
-// at the end of a drag.
-playback_set_volume :: proc(s: ^State, v: f32, save: bool) {
+Volume_Change :: enum {Drag, Scroll, Commit}
+
+playback_set_volume :: proc(s: ^State, v: f32, change := Volume_Change.Commit) {
 	pb := &s.playback
 	s.settings.volume = v
-	s.volume_tip_until = s.ui.time + 0.8 if save && !s.ui.menu_open else 0
+	s.volume_tip_until = s.ui.time + 0.8 if change != .Drag && !s.ui.menu_open else 0
 	if pb.player != nil && v != pb.volume_sent {
 		audio.set_volume(pb.player, v)
 		pb.volume_sent = v
 	}
-	if save {
-		s.volume_before_override = nil
+	if change == .Drag {
+		return
+	}
+	s.volume_before_override = nil
+	if change == .Scroll {
+		// Keep the latest value for shutdown, but write once after the gesture.
+		settings_put(&s.data.settings_store, s.settings)
+		s.volume_save_at = s.ui.time + 0.3
+	} else {
+		s.volume_save_at = 0
 		settings_queue(&s.data, s.settings)
 	}
 }

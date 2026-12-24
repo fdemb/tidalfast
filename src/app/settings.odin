@@ -288,6 +288,10 @@ settings_flush :: proc(store: ^Settings_Store) -> bool {
 // it now when there are no workers or now is set.
 settings_queue :: proc(d: ^Data, st: Settings, now := false) {
 	settings_put(&d.settings_store, st)
+	settings_request_flush(d, now)
+}
+
+settings_request_flush :: proc(d: ^Data, now := false) {
 	if d.running && !now {
 		push_job(d, {payload = Save_Settings_Job{}})
 	} else if !settings_flush(&d.settings_store) {

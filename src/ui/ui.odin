@@ -73,6 +73,7 @@ Box_Flag :: enum u32 {
 	Clickable, // gets hot and active, takes mouse presses
 	Focusable, // Tab stops here, Enter clicks it, and Space in a menu
 	View_Scroll, // takes scroll input into view_off
+	Scroll_Adjust, // clickable control taking vertical scroll without momentum
 	Allow_Overflow_X, // children may be wider than the box
 	Allow_Overflow_Y,
 	Floating_X, // placed at fixed_pos, outside the parent's layout
@@ -287,6 +288,7 @@ State :: struct {
 	scroll_latch:   [2]Key, // the scroll views a trackpad gesture started over
 	scroll_key:     [2]Key, // this frame's scroll goes to these boxes
 	scroll:         [2]f32, // points, this frame
+	scroll_direct_y: f32, // vertical scroll without momentum
 	scroll_precise: [2]f32, // the part of scroll from trackpads, applied without easing
 	gesture:        Gesture, // the trackpad gesture, for stretch_view
 	focus:          Key,
@@ -605,6 +607,7 @@ process_events :: proc(u: ^State, events: []platform.Event, text_bytes: []u8) {
 	u.edit_count = 0
 	u.scroll = {}
 	u.scroll_precise = {}
+	u.scroll_direct_y = 0
 	u.scroll_key = {}
 	u.gesture = {in_momentum = u.gesture.in_momentum, vel = u.gesture.vel, vel_time = u.gesture.vel_time}
 	u.drop = u.drop_next
@@ -674,6 +677,9 @@ process_events :: proc(u: ^State, events: []platform.Event, text_bytes: []u8) {
 			d := scroll_delta(e)
 			gesture_event(&u.gesture, e, d)
 			u.scroll += d
+			if e.momentum_phase == .None {
+				u.scroll_direct_y += d.y
+			}
 			if e.precise {
 				u.scroll_precise += d
 			}
@@ -1037,6 +1043,9 @@ scroll_hit_at :: proc(u: ^State, pos: [2]f32, axis: Axis) -> Key {
 		h := u.hits[i]
 		if !rect_contains(h.rect, pos) {
 			continue
+		}
+		if axis == .Y && .Scroll_Adjust in h.flags {
+			return h.key if !u.menu_open || h.in_menu else 0
 		}
 		if .View_Scroll in h.flags && overflow in h.flags {
 			return h.key
@@ -1490,7 +1499,7 @@ signal :: proc(b: ^Box) -> (s: Signal) {
 	}
 	for axis in 0 ..< 2 {
 		if u.scroll_key[axis] == k {
-			s.scroll[axis] = u.scroll[axis]
+			s.scroll[axis] = u.scroll_direct_y if axis == 1 && .Scroll_Adjust in b.flags else u.scroll[axis]
 		}
 	}
 	return

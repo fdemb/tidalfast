@@ -3,6 +3,7 @@ package tidal_tests
 import "core:fmt"
 import "core:mem"
 import vmem "core:mem/virtual"
+import "core:os"
 import "core:slice"
 import "core:testing"
 import "core:time"
@@ -596,4 +597,51 @@ volume_percentage_tracks_adjustments_then_expires :: proc(t: ^testing.T) {
 	testing.expect(t, tip != nil && tip.label == "60%")
 	library_frame(t, s, &f, press(s, "Volume"))
 	testing.expect(t, find_box(s.ui.floating_root, "volume_preview") == nil)
+}
+
+@(test)
+scroll_adjusts_only_the_target_volume_without_momentum :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
+	s := library_state(true)
+	defer library_state_free(s)
+	path := fmt.aprintf("%s/tidalfast-volume-%d.json", temp_base(), time.now()._nsec)
+	defer os.remove(path)
+	s.data.settings_store.path = path
+	s.settings.volume = 0.5
+	s.bar_over_content = true
+	f := Frame{size = {1100, 620}}
+	library_frame(t, s, &f)
+	r := find_box(s.ui.root, "volume").rect
+	x, y := r.x + r.w / 2, r.y + r.h / 2
+	library_frame(t, s, &f, {kind = .Mouse_Move, x = x, y = y}, {kind = .Scroll, x = x, y = y, dy = 1})
+	testing.expect_value(t, s.settings.volume, 0.52)
+	testing.expect(t, !os.exists(path))
+	testing.expect(t, find_box(s.ui.floating_root, "volume_preview") != nil)
+	library_frame(t, s, &f, {kind = .Scroll, x = x, y = y, precise = true, phase = .Began, dy = -16})
+	level := s.settings.volume
+	testing.expect(t, level > 0.5 && level < 0.52)
+	library_frame(t, s, &f, {kind = .Scroll, x = x, y = y, precise = true, momentum_phase = .Changed, dy = -100})
+	testing.expect_value(t, s.settings.volume, level)
+	library_frame(t, s, &f, {kind = .Mouse_Move, x = 420, y = 250}, {kind = .Scroll, x = 420, y = 250, dy = -1})
+	testing.expect_value(t, s.settings.volume, level)
+	f.size.x = 480
+	library_frame(t, s, &f)
+	r = find_box(s.ui.root, "volume_button").rect
+	x, y = r.x + r.w / 2, r.y + r.h / 2
+	library_frame(t, s, &f, {kind = .Mouse_Move, x = x, y = y}, {kind = .Scroll, x = x, y = y, dy = 80})
+	testing.expect(t, !s.ui.menu_open && s.settings.volume == 1)
+	library_frame(t, s, &f, press(s, "Volume"))
+	library_frame(t, s, &f, dt = 1)
+	r = find_box(s.ui.floating_root, "volume").rect
+	x, y = r.x + r.w / 2, r.y + r.h / 2
+	library_frame(t, s, &f, {kind = .Mouse_Move, x = x, y = y}, {kind = .Scroll, x = x, y = y, dy = -80})
+	testing.expect(t, s.ui.menu_open && s.settings.volume == 0)
+	st, ok := app.settings_load(path)
+	testing.expect(t, ok && st.volume == 1)
+	library_frame(t, s, &f, dt = 1)
+	st, ok = app.settings_load(path)
+	testing.expect(t, ok && st.volume == 0)
 }
