@@ -35,6 +35,7 @@ MAX_SHORTCUTS :: 8
 STACK_DEPTH :: 64
 TOOLTIP_DELAY :: 1 // seconds of hovering before a tooltip shows
 TOOLTIP_WARM :: 1 // seconds after a tooltip that the next one shows without the delay
+SCROLL_LOCK_AFTER :: 4 // points a trackpad gesture goes before its axis is settled
 DRAG_THRESHOLD :: 4 // points the mouse moves before a press becomes a drag
 FADE_IN :: 0.08 // seconds hot_fade, active_t and focus_t take from 0 to 1
 FADE_OUT :: 0.16 // seconds they take from 1 to 0
@@ -291,6 +292,7 @@ State :: struct {
 	control_click:  bool, // the left button is down as a control-click
 	buttons_stale:  platform.Mouse_Buttons, // held here but up in hardware last frame
 	scroll_latch:   [2]Key, // the scroll views a trackpad gesture started over
+	scroll_lock:    Scroll_Lock, // the one axis that gesture scrolls
 	scroll_key:     [2]Key, // this frame's scroll goes to these boxes
 	scroll:         [2]f32, // points, this frame
 	scroll_direct_y: f32, // vertical scroll without momentum, positive when the device moved up
@@ -680,9 +682,13 @@ process_events :: proc(u: ^State, events: []platform.Event, text_bytes: []u8) {
 			// started over. A mouse wheel goes wherever the mouse is.
 			if e.phase == .Began || e.phase == .May_Begin || (e.phase == .None && e.momentum_phase == .None) || u.scroll_latch == {} {
 				u.scroll_latch = {scroll_hit_at(u, u.input.mouse, .X), scroll_hit_at(u, u.input.mouse, .Y)}
+				u.scroll_lock = {}
 			}
 			u.scroll_key = u.scroll_latch
 			d := scroll_delta(e)
+			if e.phase != .None || e.momentum_phase != .None {
+				d = scroll_locked(&u.scroll_lock, d)
+			}
 			gesture_event(&u.gesture, e, d)
 			u.scroll += d
 			if e.momentum_phase == .None {
@@ -1048,6 +1054,31 @@ hit_at :: proc(u: ^State, pos: [2]f32) -> Key {
 
 // scroll_hit_at is the innermost scroll view under pos that scrolls along
 // axis. An open menu over it takes the scroll instead.
+// Scroll_Lock keeps a trackpad gesture on one axis, as AppKit's predominant
+// axis scrolling does, so a page doesn't move under a shelf scrolled
+// sideways, nor the shelf with the page.
+@(private)
+Scroll_Lock :: struct {
+	axis:    Axis,
+	settled: bool,
+	moved:   [2]f32, // since the gesture began, until it's settled
+}
+
+// scroll_locked is the part of d, the gesture's next delta, along its axis:
+// the one it has moved the most on so far, vertical when they're even. Once
+// it has gone SCROLL_LOCK_AFTER that axis stays, through the momentum too.
+@(private)
+scroll_locked :: proc(l: ^Scroll_Lock, d: [2]f32) -> (out: [2]f32) {
+	if !l.settled {
+		l.moved += d
+		x, y := abs(l.moved.x), abs(l.moved.y)
+		l.axis = .X if x > y else .Y
+		l.settled = max(x, y) >= SCROLL_LOCK_AFTER
+	}
+	out[int(l.axis)] = d[int(l.axis)]
+	return
+}
+
 @(private)
 scroll_hit_at :: proc(u: ^State, pos: [2]f32, axis: Axis) -> Key {
 	overflow := Box_Flag.Allow_Overflow_X if axis == .X else .Allow_Overflow_Y

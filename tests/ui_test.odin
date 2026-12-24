@@ -759,17 +759,44 @@ test_ui_scroll_per_axis :: proc(t: ^testing.T) {
 	now := 0.0
 	shelf_settle(&u, &now)
 
-	page, shelf, _, _ := shelf_frame(&u, &now, {kind = .Mouse_Move, x = 50, y = 40}, {kind = .Scroll, dx = -40, dy = -30, precise = true, phase = .Began})
-	testing.expect_value(t, shelf.view_off.x, f32(40))
-	testing.expect_value(t, page.view_off.y, f32(30))
-	page, shelf, _, _ = shelf_frame(&u, &now, {kind = .Mouse_Move, x = 50, y = 150}, {kind = .Scroll, dx = -10, dy = -10, precise = true, momentum_phase = .Changed})
-	testing.expect_value(t, shelf.view_off.x, f32(50))
-	testing.expect_value(t, page.view_off.y, f32(40))
+	at := platform.Event{kind = .Mouse_Move, x = 50, y = 40}
+	trackpad :: proc(dx, dy: f32, phase: platform.Scroll_Phase, momentum := platform.Scroll_Phase.None) -> platform.Event {
+		return {kind = .Scroll, dx = dx, dy = dy, precise = true, phase = phase, momentum_phase = momentum}
+	}
+	expect :: proc(t: ^testing.T, page, shelf: ^ui.Box, x, y: f32, loc := #caller_location) {
+		testing.expect_value(t, shelf.view_off.x, x, loc = loc)
+		testing.expect_value(t, page.view_off.y, y, loc = loc)
+	}
+
+	// Sideways first: the page stays, though the fingers turn, and though
+	// the momentum has more of the other axis.
+	page, shelf, _, _ := shelf_frame(&u, &now, at, trackpad(-40, -30, .Began))
+	expect(t, page, shelf, 40, 0)
+	page, shelf, _, _ = shelf_frame(&u, &now, trackpad(-5, -50, .Changed))
+	expect(t, page, shelf, 45, 0)
+	shelf_frame(&u, &now, trackpad(0, 0, .Ended))
+	page, shelf, _, _ = shelf_frame(&u, &now, {kind = .Mouse_Move, x = 50, y = 150}, trackpad(-5, -10, .None, .Began))
+	expect(t, page, shelf, 50, 0)
+
+	// The next gesture settles anew: down, and the shelf stays.
+	page, shelf, _, _ = shelf_frame(&u, &now, at, trackpad(-10, -30, .Began))
+	expect(t, page, shelf, 50, 30)
+	page, shelf, _, _ = shelf_frame(&u, &now, at, trackpad(-60, -10, .Changed))
+	expect(t, page, shelf, 50, 40)
 	shelf_settle(&u, &now)
 
-	page, shelf, _, _ = shelf_frame(&u, &now, {kind = .Mouse_Move, x = 50, y = 20}, {kind = .Scroll, dy = -2})
-	testing.expect_value(t, page.view_off_target.y, f32(40 + 2 * ui.SCROLL_LINE))
-	testing.expect_value(t, shelf.view_off_target.x, f32(50))
+	// A stray point the other way at the start doesn't decide it.
+	shelf_frame(&u, &now, {kind = .Mouse_Move, x = 50, y = 20}, trackpad(0, -1, .Began))
+	page, shelf, _, _ = shelf_frame(&u, &now, trackpad(-20, 0, .Changed))
+	expect(t, page, shelf, 70, 41)
+	page, shelf, _ = shelf_settle(&u, &now)
+
+	// A wheel, and a touchpad that sends no phases, aren't locked.
+	page, shelf, _, _ = shelf_frame(&u, &now, trackpad(-10, -9, .None))
+	expect(t, page, shelf, 80, 50)
+	page, shelf, _, _ = shelf_frame(&u, &now, {kind = .Scroll, dy = -2})
+	testing.expect_value(t, page.view_off_target.y, f32(50 + 2 * ui.SCROLL_LINE))
+	testing.expect_value(t, shelf.view_off_target.x, f32(80))
 }
 
 @(test)
