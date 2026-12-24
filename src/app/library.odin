@@ -127,6 +127,7 @@ Library :: struct {
 	play_waiting:  bool, // a double-clicked playlist plays once it can
 	play_gen:      u32, // its list_gen
 	reveal:        Reveal,
+	table_shown:   bool, // the last frame had the track list
 }
 
 // Songs_Total is the open list's length in seconds, and the list_gen,
@@ -593,6 +594,7 @@ draw_main_view :: proc(s: ^State, main_w, h: f32) {
 // draw_view is what the history's current place shows in the main view,
 // w wide and h tall.
 draw_view :: proc(s: ^State, w, h: f32) {
+	s.library.table_shown = false
 	if home_showing(s) {
 		draw_home(s, w, h)
 		return
@@ -621,6 +623,7 @@ draw_view :: proc(s: ^State, w, h: f32) {
 // wide and view_h tall.
 draw_track_list :: proc(s: ^State, main_w, view_h: f32) {
 	lib := &s.library
+	lib.table_shown = true
 	kind := list_kind(s)
 	cols := track_columns(main_w - 2 * LIST_PAD, kind)
 	// Durations are m:ss however long, so the widest has the longest

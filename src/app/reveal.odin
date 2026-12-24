@@ -13,10 +13,15 @@ Reveal_Playing :: struct {}
 
 // Reveal is a playing track the track list should scroll to.
 Reveal :: struct {
-	on:    bool,
-	jump:  bool, // the list was just opened, so go there at once
-	key:   u64, // list_key of the list to find it in
-	track: i64, // 0 with the fake data, where the queue's row has it
+	on:       bool,
+	jump:     bool, // the list was just opened, so go there at once
+	key:      u64, // list_key of the list to find it in
+	track:    i64, // 0 with the fake data, where the queue's row has it
+	search:   u32, // Search.gen then: a later search calls it off
+	// Where the list was when it first showed. Moving either calls it off.
+	seen:     bool,
+	scroll:   f32,
+	selected: int,
 }
 
 // queue_origin is the open list as playback_play_row keeps it, for
@@ -81,8 +86,9 @@ reveal_playing :: proc(s: ^State) -> bool {
 		return false
 	}
 	pb := &s.playback
-	showing := list_key(s) == key && track_list_showing(s)
+	showing := list_key(s) == key && s.library.table_shown
 	s.library.reveal = {on = true, jump = !showing, key = key, track = 0 if pb.fake else pb.entries[pb.index].id}
+	defer s.library.reveal.search = s.search.gen
 	if showing {
 		return true
 	}
@@ -98,41 +104,39 @@ reveal_playing :: proc(s: ^State) -> bool {
 	return true
 }
 
-// track_list_showing says whether the main view is the open list's table,
-// as draw_view picks it.
-@(private = "file")
-track_list_showing :: proc(s: ^State) -> bool {
-	if home_showing(s) || settings_showing(s) {
-		return false
-	}
-	if p := artist_place(s); p != nil {
-		_, table := p.artist_view.(Artist_Top_Tracks)
-		return table
-	}
-	return !search_page_showing(s) || search_showing(s) && s.search.tab == .Songs
-}
-
 // reveal_scroll scrolls list, the track list, to the track reveal_playing
 // asked for and selects it, once its row has loaded. The rows start at
 // rows_top, under pinned points of headings, in a view view_h tall. A list
-// just opened starts there. Scrolling by hand while the rows load calls it
-// off.
+// just opened starts there. Scrolling or selecting while the rows load calls
+// it off.
 reveal_scroll :: proc(s: ^State, list: ^ui.Box, rows_top, pinned, view_h: f32) {
 	r := &s.library.reveal
-	if !r.on || r.key != list_key(s) {
+	if !r.on {
 		return
 	}
-	if ui.signal(list).scroll.y != 0 {
+	if r.search != s.search.gen {
+		r.on = false
+		return
+	}
+	if r.key != list_key(s) {
+		return
+	}
+	lib := &s.library
+	if !r.seen {
+		r.seen, r.scroll, r.selected = true, list.view_off_target.y, lib.selected
+	} else if r.scroll != list.view_off_target.y || r.selected != lib.selected {
 		r.on = false
 		return
 	}
 	row := reveal_row(s)
 	if row < 0 {
-		r.on = view_loading(&s.data.view)
+		// A cached list may be out of date and on its way again.
+		r.on = view_loading(&s.data.view) || s.data.refresh.source != .None
 		return
 	}
 	r.on = false
-	s.library.selected = row
+	lib.selected = row
+	lib.anchor_row = -1 // a refresh that just landed would keep the old place
 	top := rows_top + f32(row) * TRACK_ROW_H
 	shown := view_h - bar_inset(s)
 	if !r.jump && top >= list.view_off_target.y + pinned && top + TRACK_ROW_H <= list.view_off_target.y + shown {

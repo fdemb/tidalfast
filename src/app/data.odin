@@ -474,6 +474,7 @@ account_end :: proc(s: ^State) {
 	search_forget(s)
 	s.history = {}
 	s.library.playlist = 0
+	s.library.reveal = {}
 }
 
 request_playlists :: proc(d: ^Data) {
