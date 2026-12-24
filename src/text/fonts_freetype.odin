@@ -124,8 +124,14 @@ Face_Native :: struct {
 	ft_size:   f32, // the pixel size last set on ft
 }
 
-// Loader_Native is empty: fontconfig needs nothing kept.
-Loader_Native :: struct {}
+// Loader_Native is the fallback faces found for each font so far, as
+// indices into Loader.known in the order they were found, and how many
+// times fontconfig was asked for one.
+Loader_Native :: struct {
+	found:       [Font][MAX_FACES]u8,
+	found_count: [Font]int,
+	searches:    int,
+}
 
 // Raster is the FreeType library, and the glyph last loaded into a face's
 // slot, so rasterize after glyph_box doesn't load it again.
@@ -266,7 +272,7 @@ known_or_load :: proc(l: ^Loader, path: cstring, index: int, need: rune, res: ^L
 		return false
 	}
 	face.name = name
-	l.known[l.known_count] = {name = name, kb = face.kb}
+	l.known[l.known_count] = {name = name, kb = face.kb, color = face.color}
 	l.known_count += 1
 	res.found = name
 	res.face = face

@@ -45,6 +45,7 @@ Known_Face :: struct {
 	units_per_em: f32,
 	ascent:       f32,
 	descent:      f32,
+	color:        bool, // set on Linux only
 }
 
 Loader :: struct {

@@ -6,6 +6,8 @@ package text
 
 import "core:c"
 
+import "../../third_party/kbts"
+
 foreign import fontconfig "system:fontconfig"
 
 FcPattern :: rawptr
@@ -52,11 +54,19 @@ FC_WEIGHTS := [Font]c.int {
 
 // load finds a fallback font with the request's character, the way
 // fontconfig orders them for a sans-serif face of the font's weight, and
-// loads the first whose cmap (as kb_text_shape reads it) has it.
+// loads the first whose cmap (as kb_text_shape reads it) has it. Sorting
+// every font is the slow part, so a face already found for the font is used
+// if it has the character, as in_fallbacks does on the UI thread: a string's
+// characters are all asked for before the first one's face is there.
 @(private)
 load :: proc(l: ^Loader, req: Load_Request) -> (res: Load_Result) {
 	res.request = req
 	r := req.codepoint
+	if known := found_with(l, req.font, r); known >= 0 {
+		res.found = l.known[known].name
+		return
+	}
+	l.native.searches += 1
 	pattern := FcPatternCreate()
 	defer FcPatternDestroy(pattern)
 	charset := FcCharSetCreate()
@@ -90,8 +100,42 @@ load :: proc(l: ^Loader, req: Load_Request) -> (res: Load_Result) {
 		// The high bits name an instance of a variable font; kb_text_shape
 		// reads the default one.
 		if known_or_load(l, file, int(index) & 0xffff, r, &res) {
+			found_add(l, req.font, res.found)
 			return
 		}
 	}
 	return
+}
+
+// found_with returns the first face found for font so far that has r, as
+// an index into l.known, or -1. Only a colour face counts for an emoji.
+@(private = "file")
+found_with :: proc(l: ^Loader, font: Font, r: rune) -> int {
+	emoji := emoji_presentation(r)
+	for i in l.native.found[font][:l.native.found_count[font]] {
+		k := &l.known[i]
+		if (k.color || !emoji) && kbts.CodepointToGlyphId(&k.kb, r) != 0 {
+			return int(i)
+		}
+	}
+	return -1
+}
+
+// found_add notes that the known face with this name is one of font's
+// fallbacks.
+@(private = "file")
+found_add :: proc(l: ^Loader, font: Font, name: u64) {
+	n := &l.native.found_count[font]
+	for i in l.native.found[font][:n^] {
+		if l.known[i].name == name {
+			return
+		}
+	}
+	for &k, i in l.known[:l.known_count] {
+		if k.name == name {
+			l.native.found[font][n^] = u8(i)
+			n^ += 1
+			return
+		}
+	}
 }
