@@ -11,13 +11,13 @@ package app
 // and counts, never tokens or URLs.
 
 import "base:runtime"
-import "core:hash"
+import "core:hash/xxhash"
 import "core:mem"
 import "core:os"
 import "core:slice"
 
 FILE_MAGIC :: 0x434c_4654 // "TFLC"
-FILE_FORMAT :: 3
+FILE_FORMAT :: 4
 
 File_Str :: struct {
 	off, len: u32,
@@ -35,7 +35,7 @@ File_Header :: struct {
 	version: List_Version, // the sidebar's: Liked Songs'
 	hint:    i64, // the list's length as TIDAL counts it
 	id:      File_Str,
-	sum:     u64, // FNV-1a of everything after the header
+	sum:     u64, // XXH3 of everything after the header, see file_sum
 }
 
 // File_Row is a Row on disk. Its artists are their Artist_Refs' bytes,
@@ -103,11 +103,17 @@ writer_make :: proc(source: Source, id: string, count, text: int, allocator: run
 	return
 }
 
+// file_sum is the sum of a list or sidebar file.
+@(private = "file")
+file_sum :: proc(file: []u8) -> u64 {
+	return xxhash.XXH3_64(file[size_of(File_Header):])
+}
+
 // file_seal fills in a list or sidebar file's sum, which the encode procs
 // leave out.
 file_seal :: proc(file: []u8) {
 	h := (^File_Header)(raw_data(file))
-	h.sum = hash.fnv64a(file[size_of(File_Header):])
+	h.sum = file_sum(file)
 }
 
 // list_encode is a done list as a file, without its sum (see file_seal).
@@ -183,7 +189,7 @@ file_check :: proc(data: []u8, source: Source, id: string) -> (h: ^File_Header, 
 	if len(data) != text_at + int(h.text) {
 		return nil, nil, nil, .Short
 	}
-	if hash.fnv64a(data[size_of(File_Header):]) != h.sum {
+	if file_sum(data) != h.sum {
 		return nil, nil, nil, .Damaged
 	}
 	text = data[text_at:]
