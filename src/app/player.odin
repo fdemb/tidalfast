@@ -91,6 +91,7 @@ Playback :: struct {
 	loaded:          int, // rows loaded when the snapshot was taken
 	moved:           u32, // the list's moved then
 	list_key:        u64, // list_key of the list the queue came from
+	origin:          List_Place, // that list, empty after a restart, see queue_place
 	queue_gen:       u32, // goes up each time a new list replaces the queue
 	fake:            bool,
 
@@ -352,6 +353,7 @@ playback_play_row :: proc(s: ^State, i: int) {
 	}
 	queue_snapshot(s, &s.data.view)
 	s.playback.list_key = list_key(s)
+	s.playback.origin = queue_origin(s, i)
 	queue_reorder(s, {i})
 	s.playback.queue_gen += 1
 	start_item(s, i)

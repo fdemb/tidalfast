@@ -33,9 +33,9 @@ TIDALFAST_VERSION=1.2.3 sets the version, else a v1.2.3 tag on HEAD, else 0.0.0.
 
 TIDALFAST_SIGN_IDENTITY=name signs the macOS app and the dist bundle with
 that code signing identity (see `security find-identity -v -p codesigning`)
-instead of ad hoc. The Keychain then knows the app by its identifier and
-certificate rather than the hash of one build, so a rebuild doesn't ask
-again for the saved login.
+instead of ad hoc. With a certificate from Apple, the Keychain knows the app
+by its team rather than the hash of one build, so a rebuild doesn't ask again
+for the saved login. A self-signed certificate has no team and still asks.
 """
 
 import glob
@@ -473,9 +473,9 @@ def build_macos(b):
 		return
 
 	# Link to a temp name, sign, and rename, so a running app keeps the
-	# binary it mapped. Without TIDALFAST_SIGN_IDENTITY each build has a new
-	# ad hoc signature, which the login Keychain treats as a different app:
-	# it asks again for access to the saved TIDAL login.
+	# binary it mapped. Unless TIDALFAST_SIGN_IDENTITY names a certificate
+	# from Apple, the login Keychain treats each build as a different app: it
+	# asks again for access to the saved TIDAL login.
 	out = b.out
 	mkdir(f"{out}/measure")
 	shell_objects(f"{out}/shell", clang_flags)

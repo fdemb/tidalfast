@@ -286,7 +286,6 @@ time_counters_fit_every_value :: proc(t: ^testing.T) {
 	}
 }
 
-@(private = "file")
 find_box :: proc(b: ^ui.Box, id: string) -> ^ui.Box {
 	if b.id == id {
 		return b

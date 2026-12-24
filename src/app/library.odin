@@ -126,6 +126,7 @@ Library :: struct {
 	nav_float:     f32, // this frame's shadow under Back and Forward, 0 to 1 (nav_float)
 	play_waiting:  bool, // a double-clicked playlist plays once it can
 	play_gen:      u32, // its list_gen
+	reveal:        Reveal,
 }
 
 // Songs_Total is the open list's length in seconds, and the list_gen,
@@ -640,6 +641,7 @@ draw_track_list :: proc(s: ^State, main_w, view_h: f32) {
 		list.view_off.y, list.view_off_target.y = 0, 0
 	}
 	history_scroll(s, list)
+	reveal_scroll(s, list, rows_top, header_pinned_h(h), view_h)
 	if s.bench.running && s.bench.ui {
 		list.view_off.y = rows_top + bench_offset(s, view_h)
 		list.view_off_target.y = list.view_off.y
@@ -1129,7 +1131,7 @@ draw_player_bar :: proc(s: ^State, w, h: f32) {
 		if item != nil {
 			title = item.title
 			cover_size: f32 = 44 if tight else PLAYER_COVER
-			cover_art(s, .Album, item.cover, u32(s.playback.index) * 2654435761 >> 7, cover_size, ui.px(cover_size), radius = 7, texture_size = PLAYER_COVER)
+			playing_cover(s, item, cover_size)
 			ui.spacer(ui.px(8 if tight else 12))
 		}
 		ui.column("", {}, ui.fill(), ui.fill())
@@ -1675,6 +1677,7 @@ Pending :: union {
 	Search_Now,
 	Close_Search,
 	Play_Row,
+	Reveal_Playing,
 	Go_Back,
 	Go_Forward,
 	Log_Out,
@@ -1786,6 +1789,9 @@ play_when_ready :: proc(s: ^State) -> bool {
 apply_pending :: proc(s: ^State) -> bool {
 	pending := s.pending
 	s.pending = nil
+	if pending != nil {
+		s.library.reveal = {} // going elsewhere calls it off
+	}
 	// Cmd-F and Cmd-L go to the search field only while it's built.
 	on_search_page := search_page_showing(s)
 	defer if on_search_page && !search_page_showing(s) {
@@ -1827,6 +1833,10 @@ apply_pending :: proc(s: ^State) -> bool {
 		search_close(s)
 	case Play_Row:
 		if !play_ordered(s, p) {
+			return false
+		}
+	case Reveal_Playing:
+		if !reveal_playing(s) {
 			return false
 		}
 	case Go_Back:
