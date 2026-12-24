@@ -1,6 +1,8 @@
 # Installs the Odin release that .odin-version names and puts it on PATH. On
 # Linux it also builds vendor:stb's static libraries, which Odin doesn't
-# ship built for Linux.
+# ship built for Linux. On macOS it cuts the ones it ships down to arm64: in
+# dev-2026-12 the arm64 slices aren't page aligned, which macOS 15's linker
+# refuses.
 name: Install Odin
 description: Installs the Odin release in .odin-version
 runs:
@@ -19,11 +21,16 @@ runs:
           echo "$dir" >> "$GITHUB_PATH"
           if [ "$RUNNER_OS" = Linux ]; then
             (cd "$("$dir/odin" root)/vendor/stb/src" && sh build_stb.sh)
+          else
+            for lib in "$("$dir/odin" root)"/vendor/stb/lib/darwin/stb_*.a; do
+              lipo "$lib" -thin arm64 -output "$lib"
+            done
           fi
           ;;
         Windows)
           curl -fsSL -o "$RUNNER_TEMP/odin.zip" "$url/odin-windows-amd64-$version.zip"
-          unzip -q "$RUNNER_TEMP/odin.zip" -d "$dir"
+          # The image has no unzip, and Git's tar can't read a zip. Windows' can.
+          "$SYSTEMROOT/System32/tar.exe" -xf "$RUNNER_TEMP/odin.zip" -C "$dir"
           odin=$(find "$dir" -name odin.exe | head -n 1)
           cygpath -w "$(dirname "$odin")" >> "$GITHUB_PATH"
           ;;
