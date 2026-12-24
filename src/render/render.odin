@@ -350,12 +350,33 @@ premultiplied_exact :: proc(c, a: u8) -> u8 {
 // Built at start.
 premultiplied_lut: [256][256]u8
 
+// Where both curves are powers, encode(decode(s) * alpha) is
+// (s + 0.055) * alpha^(1/2.4) - 0.055, so a row takes one pow for most of
+// its texels. The rest, on a curve's straight part or too near a rounding
+// boundary for the two to surely agree, go through premultiplied_exact.
 @(init, private)
 build_premultiplied_lut :: proc "contextless" () {
 	context = runtime.default_context()
 	for a in 1 ..< 255 {
-		for c in 0 ..< 256 {
-			premultiplied_lut[a][c] = premultiplied_exact(u8(c), u8(a))
+		row := &premultiplied_lut[a]
+		alpha := f32(a) / 255
+		scale := math.pow(alpha, 1 / 2.4)
+		for c in 0 ..< a {
+			straight := f32(c) / 255 / alpha
+			encoded := (straight + 0.055) * scale - 0.055
+			level := encoded * 255 + 0.5
+			over := level - f32(u8(level))
+			near := over < 0.001 || over > 0.999
+			if straight <= 0.0405 || encoded <= 0.0405 || near {
+				row[c] = premultiplied_exact(u8(c), u8(a))
+			} else {
+				row[c] = u8(level)
+			}
+		}
+		// A channel at or over its alpha counts as full.
+		full := premultiplied_exact(u8(a), u8(a))
+		for c in a ..< 256 {
+			row[c] = full
 		}
 	}
 }
