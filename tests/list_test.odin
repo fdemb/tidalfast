@@ -503,3 +503,36 @@ keyboard_focus_selects_the_first_row_in_view :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, shown, "the selected row is in view")
 }
+
+@(test)
+seek_preview_follows_pointer_without_seeking :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
+	s := library_state(true)
+	defer library_state_free(s)
+	s.playback.items = []app.Queue_Item{{title = "Track", seconds = 240}}
+	s.playback.index = 0
+	f: Frame
+	library_frame(t, s, &f)
+	r := find_box(s.ui.root, "progress").rect
+	x, y := r.x + r.w / 2, r.y + r.h / 2
+	library_frame(t, s, &f, {kind = .Mouse_Move, x = x, y = y})
+	tip := find_box(s.ui.floating_root, "seek_preview")
+	if !testing.expect(t, tip != nil) {
+		return
+	}
+	testing.expect_value(t, tip.label, "2:00")
+	testing.expect(t, abs(tip.rect.x + tip.rect.w / 2 - x) <= 0.5 && tip.rect.y + tip.rect.h < r.y)
+	testing.expect(t, !s.playback.dragging && app.playback_position(s) == 0)
+	library_frame(t, s, &f, {kind = .Mouse_Move, x = x, y = 10})
+	testing.expect(t, find_box(s.ui.floating_root, "seek_preview") == nil)
+	library_frame(t, s, &f, {kind = .Mouse_Down, x = x, y = y, button = .Left})
+	library_frame(t, s, &f, {kind = .Mouse_Move, x = r.x + r.w + 40, y = y})
+	tip = find_box(s.ui.floating_root, "seek_preview")
+	testing.expect(t, tip != nil && tip.label == "4:00" && s.playback.drag_seconds == 240)
+	library_frame(t, s, &f, {kind = .Mouse_Move, x = r.x - 40, y = y})
+	tip = find_box(s.ui.floating_root, "seek_preview")
+	testing.expect(t, tip != nil && tip.label == "0:00" && s.playback.drag_seconds == 0)
+}

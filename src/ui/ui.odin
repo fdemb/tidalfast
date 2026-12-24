@@ -142,7 +142,7 @@ Build :: struct {
 	bar_top:                   f32, // a scroll view's top right under something drawn over it, which its scrollbar stays below
 	keep_in_window:            bool, // a floating box moved inside the window once its size is known, see fit_floating
 	flip_y:                    f32, // with keep_in_window, where its bottom goes when it doesn't fit below
-	above:                     bool, // with keep_in_window, its bottom goes at flip_y even when it fits below
+	above:                     bool, // place above the anchor or flip_y even when it fits below
 	anchor:                    ^Box, // a floating box centred under this one, or above it when there's no room below, see fit_floating
 	id:                        string, // as given; must live until end_frame
 	label:                     string, // the part of id before "##"
@@ -1162,9 +1162,9 @@ fit_floating :: proc(u: ^State) {
 	for b := u.floating_root.first; b != nil; b = b.next {
 		pos := [2]f32{b.rect.x, b.rect.y}
 		if a := b.anchor; a != nil {
-			pos.x = a.rect.x + (a.rect.w - b.rect.w) / 2
+			pos.x = a.rect.x + (a.rect.w - b.rect.w) / 2 + b.fixed_pos.x
 			pos.y = a.rect.y + a.rect.h + TOOLTIP_GAP
-			if pos.y + b.rect.h > u.height - MARGIN {
+			if b.above || pos.y + b.rect.h > u.height - MARGIN {
 				pos.y = a.rect.y - TOOLTIP_GAP - b.rect.h
 			}
 		} else if !b.keep_in_window {

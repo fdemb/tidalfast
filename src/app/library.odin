@@ -1310,9 +1310,9 @@ draw_progress :: proc(s: ^State, position, duration: f64, active: bool) {
 	slider := ui.column("progress", {.Clickable} if active else {}, ui.fill(), ui.fill())
 	ui.accessible(slider, .Slider, "Position", cat(clock(position), " of ", clock(duration)))
 	sig := ui.signal(slider)
-	if active && duration > 0 && slider.rect.w > 2 * SLIDER_PAD && (sig.held || sig.released) {
-		frac := slider_fraction(sig)
-		pb.drag_seconds = f64(frac) * duration
+	can_seek := active && duration > 0 && slider.rect.w > 2 * SLIDER_PAD
+	if can_seek && (sig.held || sig.released) {
+		pb.drag_seconds = f64(slider_fraction(slider, sig.mouse.x)) * duration
 		pb.dragging = !sig.released
 		if sig.released {
 			playback_seek(s, pb.drag_seconds)
@@ -1320,12 +1320,33 @@ draw_progress :: proc(s: ^State, position, duration: f64, active: bool) {
 	} else if !sig.held {
 		pb.dragging = false
 	}
+	if can_seek && (sig.held || sig.hovering && !s.ui.menu_open && s.ui.input.buttons == {}) {
+		frac := slider_fraction(slider, ui.mouse().x)
+		tip := slider_tip("seek_preview", slider, clock(f64(frac) * duration))
+		tip.fixed_pos.x = (frac - 0.5) * (slider.rect.w - 2 * SLIDER_PAD)
+	}
 	draw_slider(slider, progress_fraction(playback_position(s), duration), active)
 }
 
-slider_fraction :: proc(sig: ui.Signal) -> f32 {
-	r := sig.box.rect
-	return clamp((sig.mouse.x - r.x - SLIDER_PAD) / (r.w - 2 * SLIDER_PAD), 0, 1)
+slider_tip :: proc(id: string, anchor: ^ui.Box, value: string) -> ^ui.Box {
+	ui.floating()
+	ui.text_style(.Medium, 12, TEXT)
+	ui.set_next_text_align(.Center)
+	ui.set_next_text_pad(8)
+	ui.set_next_background(ui.TOOLTIP_BACKGROUND)
+	ui.set_next_border_color(ui.TOOLTIP_BORDER)
+	ui.set_next_radius(ui.TOOLTIP_RADIUS)
+	ui.set_next_shadow({blur = 8, y = 2, alpha = 0.35})
+	b := ui.box_make(id, {.Floating_X, .Floating_Y, .Draw_Text, .Draw_Background, .Draw_Border, .Draw_Shadow}, ui.text_size(), ui.px(ui.TOOLTIP_H))
+	b.label = value
+	b.anchor = anchor
+	b.above = true
+	return b
+}
+
+slider_fraction :: proc(slider: ^ui.Box, x: f32) -> f32 {
+	r := slider.rect
+	return clamp((x - r.x - SLIDER_PAD) / (r.w - 2 * SLIDER_PAD), 0, 1)
 }
 
 // The zero-width column follows the fill in layout, so the handle lands
@@ -1443,7 +1464,7 @@ volume_slider :: proc(s: ^State, width: f32) {
 	slider := ui.column("volume", {.Clickable}, ui.fill(), ui.px(VOLUME_H))
 	sig := ui.signal(slider)
 	if (sig.held || sig.released) && slider.rect.w > 2 * SLIDER_PAD {
-		playback_set_volume(s, slider_fraction(sig), sig.released)
+		playback_set_volume(s, slider_fraction(slider, sig.mouse.x), sig.released)
 	}
 	ui.accessible(slider, .Slider, "Volume", volume_percent(s))
 	draw_slider(slider, s.settings.volume, true)
