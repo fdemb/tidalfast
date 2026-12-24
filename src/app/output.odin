@@ -24,6 +24,7 @@ OUTPUT_MAX_W :: 180
 OUTPUT_PAD :: 10
 OUTPUT_ICON :: 16
 OUTPUT_ICON_GAP :: 6
+OUTPUT_ICON_W :: OUTPUT_ICON + 2 * OUTPUT_PAD
 OUTPUT_DOT :: 6
 OUTPUT_MENU_W :: 380
 
@@ -173,16 +174,22 @@ draw_output_button :: proc(s: ^State, width: f32) {
 		ui.text_style(.Icon, OUTPUT_ICON, mark_color(mark) if mark != .None else SECONDARY)
 		ui.text_pad(0)
 		ui.label(text.ICON_SPEAKER_HIFI, ui.px(OUTPUT_ICON), ui.fill())
-		ui.spacer(ui.px(OUTPUT_ICON_GAP))
-		ui.text_style(.Medium, 12, SECONDARY)
-		ui.label(label, ui.fill(), ui.fill())
+		if width > OUTPUT_ICON_W {
+			ui.spacer(ui.px(OUTPUT_ICON_GAP))
+			ui.text_style(.Medium, 12, SECONDARY)
+			ui.label(label, ui.fill(), ui.fill())
+		}
 		ui.spacer(ui.px(OUTPUT_PAD))
 	}
 	sig := ui.signal(b)
 	if sig.clicked {
 		open_output_menu(b.rect.x + b.rect.w - OUTPUT_MENU_W, b.rect.y - 8)
 	}
-	ui.tooltip(sig, output_description(s))
+	tip := output_description(s)
+	if width == OUTPUT_ICON_W {
+		tip = cat(label, " · ", tip)
+	}
+	ui.tooltip(sig, tip)
 	ui.spacer(ui.fill())
 
 	if ui.menu("output_menu", OUTPUT_MENU_W) {

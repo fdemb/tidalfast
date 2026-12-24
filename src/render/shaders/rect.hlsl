@@ -26,7 +26,7 @@ SamplerState nearest_sampler : register(s1);
 // target is the render target's origin and size in the drawable's pixels,
 // origin the target's origin in the drawable and the drawable pixels per
 // target pixel. SV_InstanceID starts at 0 for every draw, so first is the
-// batch's first instance. half_pixel is half a source texel, for the blur.
+// batch's first instance. half_pixel is the blur step, one texel down and half a texel up.
 cbuffer Frame : register(b0) {
 	float4 target;
 	float4 origin;

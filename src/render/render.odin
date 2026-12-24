@@ -31,10 +31,10 @@
 //
 // Backdrop: push_backdrop fills a rect with a blur of what was pushed before
 // it, as a window's material over content scrolling under it. The frame
-// then draws twice. First the instances before the backdrop go to an
-// offscreen texture half the size of the rect plus the blur's reach, which
+// then draws twice. First the instances before the backdrop go to a
+// smaller texture covering the rect plus the blur's reach, which
 // the backend blurs with a dual Kawase filter: each level halves the size,
-// then the levels add back up. Then the whole frame draws to the drawable
+// then one pass doubles it again. Then the whole frame draws to the drawable
 // as usual, the backdrop instance sampling the blurred texture. The first
 // part is skipped while backdrop_hash stays the same. Only one backdrop a
 // frame, and only where BACKDROPS is true.
@@ -158,13 +158,15 @@ MAX_BLUR_LEVELS :: 6
 
 // What end_frame needs for the frame's backdrop.
 Backdrop_Pass :: struct {
-	batch:  int, // the backdrop's batch; the ones before it are what it blurs
-	region: [4]f32, // x0 y0 x1 y1, the drawable's pixels the blur reads
-	levels: int, // halvings, 2 to MAX_BLUR_LEVELS
+	batch:      int, // the backdrop's batch; the ones before it are what it blurs
+	region:     [4]f32, // x0 y0 x1 y1, the drawable's pixels the blur reads
+	scene_size: [2]int, // pixels in the first offscreen pass
+	downs:      int, // halvings after the scene
+	result:     int, // index of the level the backdrop samples
 	// Of what the blur reads: the instances before the backdrop that reach
 	// into region, their textures, and the rest that changes the result.
 	// end_frame blurs again only when it changes.
-	hash:   u64,
+	hash: u64,
 }
 
 // Renderer is plain data so it can live in the app's persistent memory.
@@ -542,10 +544,27 @@ push_backdrop :: proc(r: ^Renderer, rect: Rect, blur, saturation: f32, tint: Col
 	if !append_instance(r, inst, 0, 0, new_batch = true) {
 		return
 	}
-	// Each level of the dual filter about doubles the reach, starting from
-	// a couple of pixels.
-	levels := clamp(int(math.round(math.log2(max(reach, 2) / 2))), 2, MAX_BLUR_LEVELS)
-	r.backdrop = {batch, region, levels, backdrop_hash(r, batch, region, levels)}
+	// A bilinear sample covers two pixels. Drawing any smaller skips
+	// strokes of text as it scrolls. A pair of down passes and one up
+	// reach about 24 drawable pixels. Each extra halving doubles that.
+	downs := clamp(int(math.round(math.log2(max(reach, 6) / 6))), 1, MAX_BLUR_LEVELS)
+	r.backdrop = {
+		batch      = batch,
+		region     = region,
+		scene_size = {(int(size.x) + 1) / 2, (int(size.y) + 1) / 2},
+		downs      = downs,
+		result     = max(downs - 2, 0),
+		hash       = backdrop_hash(r, batch, region, downs),
+	}
+}
+
+// At half a texel the four diagonal taps of a halving pass hit the
+// very same four texels as the centre sample. A whole texel lets
+// neighbouring footprints overlap, so a moving edge crosses smoothly.
+@(private)
+blur_step :: proc(size: [2]int, down: bool) -> [2]f32 {
+	step: f32 = 1 if down else 0.5
+	return {step / f32(size.x), step / f32(size.y)}
 }
 
 // Glass is how push_glass draws a lens. Lengths are in points.

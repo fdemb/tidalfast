@@ -96,6 +96,28 @@ sprites_match_images :: proc(t: ^testing.T) {
 	}
 }
 
+// One bilinear sample can only cover two source pixels along each
+// axis. A wider step skips strokes as text scrolls under the player.
+@(test)
+player_blur_samples_every_source_pixel :: proc(t: ^testing.T) {
+	if !render.BACKDROPS {
+		return
+	}
+	r := new(render.Renderer, context.temp_allocator)
+	instances := make([]render.Instance, 4, context.temp_allocator)
+	r.instances = raw_data(instances)
+	r.capacity[0] = len(instances)
+	r.width, r.height = 1100, 700
+	r.clip_depth = 1
+	r.clips[0] = {-1e9, -1e9, 1e9, 1e9}
+	for scale in ([]f32{1, 2}) {
+		r.scale = scale
+		r.backdrop = {batch = -1}
+		render.push_backdrop(r, {0, 612, 1100, 88}, 24, 1.55, {0, 0, 0, 0.72})
+		testing.expect_value(t, r.backdrop.scene_size, [2]int{int(550 * scale), int(56 * scale)})
+	}
+}
+
 // The backdrop blurs again only when its hash changes, so a change to an
 // instance under it must change the hash, and the same frame must not.
 @(test)

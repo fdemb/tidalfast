@@ -159,14 +159,13 @@ Gpu :: struct {
 	instances:       ^d3d.IBuffer,
 	instances_srv:   ^d3d.IShaderResourceView,
 	instance_bytes:  int,
-	// The backdrop, as on Vulkan: the scene at half the region's size in
+	// The backdrop, as on Vulkan: the scene at reduced size in
 	// the drawable's format, and the levels in RGBA16 float, made for the
 	// region's size and kept until it changes.
 	scene:           Blur_Image,
 	levels:          [MAX_BLUR_LEVELS]Blur_Image,
 	level_count:     int,
 	level_size:      [MAX_BLUR_LEVELS + 1][2]int,
-	region_size:     [2]int,
 	blurred_hash:    u64,
 	timer:           Gpu_Timer,
 	info:            ^d3d.IInfoQueue, // the debug layer's messages, with TIDALFAST_D3D11_DEBUG
@@ -1107,7 +1106,7 @@ draw_batches :: proc(r: ^Renderer, batches: []Batch, size: [2]u32, target, origi
 }
 
 // encode_backdrop draws the batches before the backdrop into the scene
-// texture at half size and the blur down its levels and back up, and
+// texture at reduced size and the blur down its levels and back up, and
 // returns the level the backdrop samples and the draw calls it took. When
 // what the blur reads hasn't changed since it last ran, it returns that
 // blur as it is. nil if there's no blur to sample.
@@ -1116,11 +1115,11 @@ encode_backdrop :: proc(r: ^Renderer) -> (blurred: ^d3d.IShaderResourceView, dra
 	g := &r.gpu
 	bd := r.backdrop
 	w, h := int(bd.region.z - bd.region.x), int(bd.region.w - bd.region.y)
-	if !backdrop_textures(r, w, h, bd.levels - 1) {
+	if !backdrop_textures(r, bd.scene_size, bd.downs) {
 		return nil, 0
 	}
 	if bd.hash == g.blurred_hash {
-		return g.levels[0].srv, 0
+		return g.levels[bd.result].srv, 0
 	}
 	scene := g.level_size[0]
 	// The scene's view is unbound from the shaders before it's a target.
@@ -1134,24 +1133,22 @@ encode_backdrop :: proc(r: ^Renderer) -> (blurred: ^d3d.IShaderResourceView, dra
 	origin := [4]f32{bd.region.x, bd.region.y, scale.x, scale.y}
 	draw_calls = draw_batches(r, r.batches[:bd.batch], {u32(scene.x), u32(scene.y)}, target, origin, r.textures[0].gpu.srv)
 
-	// Drawing the scene at half size was the first halving.
 	src := g.scene
-	for i in 0 ..< bd.levels - 1 {
-		blur_pass(g, g.ps_blur_down, src, g.levels[i], g.level_size[i], g.level_size[i + 1])
+	for i in 0 ..< bd.downs {
+		blur_pass(g, g.ps_blur_down, src, g.levels[i], blur_step(g.level_size[i], true), g.level_size[i + 1])
 		src = g.levels[i]
 	}
-	for i := bd.levels - 2; i > 0; i -= 1 {
-		blur_pass(g, g.ps_blur_up, g.levels[i], g.levels[i - 1], g.level_size[i + 1], g.level_size[i])
+	if i := bd.downs - 1; i > 0 {
+		blur_pass(g, g.ps_blur_up, g.levels[i], g.levels[i - 1], blur_step(g.level_size[i + 1], false), g.level_size[i])
 	}
 	g.blurred_hash = bd.hash
-	return g.levels[0].srv, draw_calls + 2 * bd.levels - 3
+	return g.levels[bd.result].srv, draw_calls + bd.downs + int(bd.downs > 1)
 }
 
-// blur_pass draws one pass of the dual filter from src, src_size texels,
-// into dst, dst_size texels. The target goes first, which unbinds it from
+// blur_pass draws one pass of the dual filter from src into dst. The target goes first, which unbinds it from
 // the shaders, then the source, which the last pass drew.
 @(private)
-blur_pass :: proc(g: ^Gpu, shader: ^d3d.IPixelShader, src, dst: Blur_Image, src_size, dst_size: [2]int) {
+blur_pass :: proc(g: ^Gpu, shader: ^d3d.IPixelShader, src, dst: Blur_Image, step: [2]f32, dst_size: [2]int) {
 	ctx := g.ctx
 	none: ^d3d.IShaderResourceView
 	ctx->PSSetShaderResources(1, 1, &none)
@@ -1163,7 +1160,7 @@ blur_pass :: proc(g: ^Gpu, shader: ^d3d.IPixelShader, src, dst: Blur_Image, src_
 	ctx->IASetPrimitiveTopology(.TRIANGLELIST)
 	ctx->VSSetShader(g.vs_blur, nil, 0)
 	ctx->PSSetShader(shader, nil, 0)
-	set_constants(g, {half_pixel = {0.5 / f32(src_size.x), 0.5 / f32(src_size.y)}})
+	set_constants(g, {half_pixel = step})
 	ctx->PSSetConstantBuffers(0, 1, &g.constants)
 	ctx->PSSetSamplers(0, 2, &g.samplers[0])
 	src_srv := src.srv
@@ -1178,20 +1175,19 @@ backdrop_release :: proc(g: ^Gpu) {
 		free_blur_image(&l, g)
 	}
 	g.level_count = 0
-	g.region_size = {}
 	g.blurred_hash = 0
 }
 
-// backdrop_textures makes the scene texture for a region w by h pixels and
+// backdrop_textures makes the scene texture at scene_size and
 // the needed levels under it, unless they're already ready.
 @(private)
-backdrop_textures :: proc(r: ^Renderer, w, h, needed: int) -> bool {
+backdrop_textures :: proc(r: ^Renderer, scene_size: [2]int, needed: int) -> bool {
 	g := &r.gpu
-	if g.scene.texture != nil && g.region_size == {w, h} && g.level_count >= needed {
+	if g.scene.texture != nil && g.level_size[0] == scene_size && g.level_count >= needed {
 		return true
 	}
 	backdrop_release(g)
-	g.level_size[0] = {max((w + 1) / 2, 1), max((h + 1) / 2, 1)}
+	g.level_size[0] = scene_size
 	ok := make_blur_image(g, &g.scene, .B8G8R8A8_UNORM_SRGB, 4, g.level_size[0])
 	for i in 0 ..< needed {
 		size := g.level_size[i]
@@ -1199,7 +1195,6 @@ backdrop_textures :: proc(r: ^Renderer, w, h, needed: int) -> bool {
 		ok &&= make_blur_image(g, &g.levels[i], .R16G16B16A16_FLOAT, 8, g.level_size[i + 1])
 	}
 	if ok {
-		g.region_size = {w, h}
 		g.level_count = needed
 	} else {
 		log.error("render: can't make the backdrop's textures")

@@ -6,7 +6,7 @@ layout(set = 0, binding = 1) uniform sampler linear_sampler;
 layout(set = 1, binding = 0) uniform texture2D src;
 
 layout(push_constant) uniform Push {
-	vec2 half_pixel; // half a source texel
+	vec2 half_pixel; // one source texel on the way down
 } push;
 
 layout(location = 0) in vec2 uv;

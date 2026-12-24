@@ -330,7 +330,7 @@ player_bar_fits_at_every_width :: proc(t: ^testing.T) {
 	pb.status = {serial = 1, rate = 96000, total = 96000 * 3725, sample = 96000 * 3500, state = .Playing}
 	s.settings.volume = 1
 
-	for w in ([]f32{575, 820, 1100, 1600}) {
+	for w in ([]f32{480, 575, 640, 820, 899, 900, 1100, 1600, 2400}) {
 		free_all(context.temp_allocator)
 		text.begin_frame(f.state, &f.r)
 		ui.begin_frame(&s.ui, nil, nil, f.state, w, 700, 0)
@@ -340,6 +340,13 @@ player_bar_fits_at_every_width :: proc(t: ^testing.T) {
 		bar := find_box(root, "player")
 		progress := find_box(root, "progress")
 		volume := find_box(root, "volume")
+		button := find_box(root, "volume_button")
+		if w < app.VOLUME_INLINE_AT {
+			testing.expect(t, volume == nil)
+			volume = button
+		} else {
+			testing.expect(t, button == nil)
+		}
 		if !testing.expect(t, bar != nil && progress != nil && volume != nil) {
 			return
 		}
@@ -351,9 +358,17 @@ player_bar_fits_at_every_width :: proc(t: ^testing.T) {
 			return
 		}
 		right :: proc(r: render.Rect) -> f32 {return r.x + r.w}
+		handle := fill.next.first.rect
+		testing.expectf(t, abs(handle.x + handle.w / 2 - right(fill.rect)) < 0.01, "%v: seek handle is off the fill", w)
+		testing.expect(t, rail.rect.w >= 60 && rail.rect.w <= 500)
+		if w >= 720 {
+			testing.expect(t, abs(rail.rect.x + rail.rect.w / 2 - w / 2) < 0.01)
+		}
 		testing.expectf(t, fill.rect.w > 0 && right(fill.rect) <= right(rail.rect) + 0.01, "%v: the fill ends at %v, the rail at %v", w, right(fill.rect), right(rail.rect))
 		testing.expectf(t, abs(fill.rect.w - rail.rect.w * 3500 / 3725) < 0.5, "%v: the fill is %v of a %v rail", w, fill.rect.w, rail.rect.w)
 		testing.expectf(t, right(at.rect) <= progress.rect.x + 0.01 && right(progress.rect) <= left.rect.x + 0.01, "%v: the rail overlaps the times", w)
+		output := find_box(root, "###output")
+		testing.expect(t, right(left.rect) <= output.rect.x && right(output.rect) <= volume.rect.x)
 		testing.expectf(t, right(volume.rect) <= w + 0.01 && right(left.rect) <= w + 0.01, "%v: the bar runs off the window", w)
 		for label in ([]^ui.Box{at, left}) {
 			need := ui.text_width(.Regular, 11, label.label)
@@ -361,6 +376,42 @@ player_bar_fits_at_every_width :: proc(t: ^testing.T) {
 		}
 	}
 	free_all(context.temp_allocator)
+}
+
+@(test)
+compact_volume_opens_drags_and_closes :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
+	s := library_state(true)
+	defer library_state_free(s)
+	s.bar_over_content = true
+	f := Frame{size = {480, 520}}
+	library_frame(t, s, &f)
+	library_frame(t, s, &f, press(s, "Volume"))
+	for _ in 0 ..< 20 {
+		library_frame(t, s, &f)
+	}
+	slider := find_box(s.ui.floating_root, "volume")
+	if !testing.expect(t, slider != nil && s.ui.menu_open) {
+		return
+	}
+	r := slider.rect
+	testing.expect(t, r.y + r.h < f.size.y - app.PLAYER_BAR_H)
+	y := r.y + r.h / 2
+	library_frame(t, s, &f, {kind = .Mouse_Down, x = r.x + r.w / 2, y = y, button = .Left})
+	testing.expect_value(t, s.settings.volume, 0.5)
+	library_frame(t, s, &f, {kind = .Mouse_Up, x = r.x + r.w - 1, y = y, button = .Left})
+	testing.expect_value(t, s.settings.volume, 1)
+	library_frame(t, s, &f, {kind = .Key_Down, key = .Left})
+	testing.expect_value(t, s.settings.volume, 1 - app.VOLUME_STEP)
+	library_frame(t, s, &f, {kind = .Key_Down, key = .Escape})
+	testing.expect(t, !s.ui.menu_open)
+	library_frame(t, s, &f, press(s, "Volume"))
+	f.size.x = 1100
+	library_frame(t, s, &f)
+	testing.expect(t, !s.ui.menu_open && find_box(s.ui.root, "volume") != nil)
 }
 
 // A list still loading when it closes goes on loading in d.queued. Gaps

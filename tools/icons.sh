@@ -26,6 +26,9 @@ bold plus e3d4
 bold check e182
 bold house e2c2
 bold speaker-hifi ea08
+bold speaker-high e44a
+bold speaker-low e44c
+bold speaker-slash e45a
 fill house e2c2
 bold magnifying-glass e30c
 fill magnifying-glass e30c

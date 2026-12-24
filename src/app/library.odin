@@ -75,10 +75,10 @@ PLAYER_BAR_H :: 88
 PLAYER_COVER :: 56
 STATUS_BAR_H :: 22
 // The player bar's blur of the views under it.
-BAR_BLUR :: 20
-BAR_SATURATION :: 1.8
-BAR_TINT :: render.Color{PANEL.r, PANEL.g, PANEL.b, 0.75}
-PLAY_GLASS :: render.Color{1, 1, 1, 0.025} // the play button's tint
+BAR_BLUR :: 24
+BAR_SATURATION :: 1.55
+BAR_TINT :: render.Color{PANEL.r, PANEL.g, PANEL.b, 0.72}
+PLAY_GLASS :: render.Color{1, 1, 1, 0.045} // the play button's tint
 TRACK_ROW_H :: 56
 PLAYLIST_ROW_H :: 50 // a playlist and the gap under it
 PLAYLIST_GAP :: 2
@@ -1108,26 +1108,33 @@ draw_player_bar :: proc(s: ^State, w, h: f32) {
 		bar.fixed_pos = {0, h - PLAYER_BAR_H - status_bar_h(s)}
 		bar.backdrop = {blur = BAR_BLUR, saturation = BAR_SATURATION}
 	}
-	ui.set_next_background(OUTLINE)
+	ui.set_next_background({1, 1, 1, 0.025})
 	ui.box_make("", {.Draw_Background}, ui.fill(), ui.px(1))
 	ui.row("", {}, ui.fill(), ui.fill())
-	side := clamp(w * 0.3, 200, 420)
-	// Below about 670 pt the title gives up room before the progress bar.
-	title_side := clamp(w * 0.3, 150, 420)
-	ui.spacer(ui.px(16))
+	// Keep the transport centred until the title needs some of the room
+	// on the right. At 480 pt leave 88 pt for the two icons on the right.
+	tight := w < 640
+	pad: f32 = 12 if tight else 18
+	transport := clamp(math.round(w * 0.42), 208, TRANSPORT_MAX)
+	sides := w - 2 * pad - transport
+	title_side := min(max(sides / 2, 184), sides - 88)
+	title_width := min(title_side - 8, 420)
+	side := sides - title_side
+	ui.spacer(ui.px(pad))
 
 	item := playback_item(s)
 	{
-		ui.row("now_playing", {}, ui.px(title_side), ui.fill())
+		ui.row("now_playing", {}, ui.px(title_width), ui.fill())
 		title := "Nothing playing"
 		if item != nil {
 			title = item.title
-			cover_art(s, .Album, item.cover, u32(s.playback.index) * 2654435761 >> 7, PLAYER_COVER, ui.px(PLAYER_COVER))
-			ui.spacer(ui.px(12))
+			cover_size: f32 = 44 if tight else PLAYER_COVER
+			cover_art(s, .Album, item.cover, u32(s.playback.index) * 2654435761 >> 7, cover_size, ui.px(cover_size), radius = 7, texture_size = PLAYER_COVER)
+			ui.spacer(ui.px(8 if tight else 12))
 		}
 		ui.column("", {}, ui.fill(), ui.fill())
 		ui.spacer(ui.fill())
-		ui.text_style(.Medium, 14, TEXT)
+		ui.text_style(.Semibold, 14, TEXT)
 		if item == nil {
 			ui.accessible(ui.label(title, ui.fill(), ui.px(20)), .Static_Text, title)
 		} else {
@@ -1161,7 +1168,7 @@ draw_player_bar :: proc(s: ^State, w, h: f32) {
 				open_artist_of(s, item.artist, item.artists, k, item.row)
 			}
 			if format := track_format(s); format != "" {
-				ui.text_style(.Regular, 11, DIM)
+				ui.text_style(.Regular, 11, QUIET)
 				ui.text_pad(0)
 				if sig := ui.link("###track_format", SECONDARY, ui.px(16), format); sig.clicked {
 					open_output_menu(sig.box.rect.x, sig.box.rect.y - 8)
@@ -1181,8 +1188,10 @@ draw_player_bar :: proc(s: ^State, w, h: f32) {
 		ui.spacer(ui.fill())
 	}
 
+	ui.spacer(ui.px(title_side - title_width))
 	{
-		ui.column("transport", {}, ui.fill(), ui.fill())
+		ui.column("transport", {}, ui.px(transport), ui.fill())
+		gap := min((transport - PLAY_SIZE - 4 * TRANSPORT_BUTTON) / 4, 12)
 		ui.spacer(ui.px(10))
 		{
 			ui.row("", {}, ui.fill(), ui.px(PLAY_SIZE))
@@ -1196,26 +1205,26 @@ draw_player_bar :: proc(s: ^State, w, h: f32) {
 				ui.data_changed() // this frame drew the old state
 			}
 			ui.tooltip(shuffle_sig, "Shuffle")
-			ui.spacer(ui.px(16))
+			ui.spacer(ui.px(gap))
 			prev := skip_button("prev", false)
 			if prev.clicked {
 				playback_previous(s)
 			}
 			ui.tooltip(prev, "Previous", PREVIOUS_HINT)
-			ui.spacer(ui.px(16))
+			ui.spacer(ui.px(gap))
 			playing := playback_playing(s)
 			sig := play_button(playing)
 			if sig.clicked {
 				playback_toggle(s)
 			}
 			ui.tooltip(sig, "Pause" if playing else "Play", PLAY_HINT)
-			ui.spacer(ui.px(16))
+			ui.spacer(ui.px(gap))
 			next := skip_button("next", true)
 			if next.clicked {
 				playback_next(s)
 			}
 			ui.tooltip(next, "Next", NEXT_HINT)
-			ui.spacer(ui.px(16))
+			ui.spacer(ui.px(gap))
 			repeat := s.settings.repeat
 			REPEAT_NAMES := [audio.Repeat]string {
 				.Off = "Off",
@@ -1230,46 +1239,49 @@ draw_player_bar :: proc(s: ^State, w, h: f32) {
 			ui.tooltip(repeat_sig, "Repeat one" if repeat == .One else "Repeat")
 			ui.spacer(ui.fill())
 		}
-		ui.spacer(ui.px(6))
 		{
-			// The times keep the width of the longest value the track can
-			// show, so they never cut off or push the bar around; the bar
-			// takes what's left.
-			ui.row("", {}, ui.fill(), ui.px(16))
-			ui.text_style(.Regular, 11, DIM)
+			ui.row("", {}, ui.fill(), ui.px(26))
+			ui.text_style(.Regular, 11, SECONDARY)
 			ui.text_pad(TIME_PAD)
 			duration := playback_duration(s)
 			position := playback_position(s)
-			longest := clock(max(duration, position))
+			// Reserve the same width on both sides, including the minus sign.
+			longest := cat("-", clock(max(duration, position)))
+			counter := ui.px(ui.counter_width(.Regular, 11, longest) + 2 * TIME_PAD)
 			ui.set_next_text_align(.Right)
-			ui.label(clock(position), ui.px(ui.counter_width(.Regular, 11, longest) + 2 * TIME_PAD), ui.fill())
+			ui.label(clock(position), counter, ui.fill())
 			draw_progress(s, position, duration, item != nil)
 			left := "0:00"
 			if item != nil {
 				left = cat("-", clock(max(duration - position, 0)))
 			}
-			ui.label(left, ui.px(ui.counter_width(.Regular, 11, cat("-", longest)) + 2 * TIME_PAD), ui.fill())
+			ui.label(left, counter, ui.fill())
 		}
 	}
 
 	{
-		// Laid out by hand so it fits in side at any window width: the volume
-		// slider gives up room before anything else does.
 		ui.row("extras", {}, ui.px(side), ui.fill())
-		output_w := min(output_width(s), side - OUTPUT_GAP)
-		slider_w := clamp(side - output_w - OUTPUT_GAP, 0, VOLUME_W)
-		ui.spacer(ui.px(side - output_w - OUTPUT_GAP - slider_w, 0))
+		compact := w < VOLUME_INLINE_AT
+		volume_w: f32 = VOLUME_BUTTON if compact else VOLUME_BUTTON + VOLUME_W
+		available := side - volume_w - OUTPUT_GAP
+		output_w := OUTPUT_ICON_W if tight || available < 88 else min(output_width(s), available)
+		ui.spacer(ui.fill())
 		draw_output_button(s, output_w)
 		ui.spacer(ui.px(OUTPUT_GAP))
-		draw_volume(s, slider_w)
+		draw_volume(s, compact, {w - pad, h - status_bar_h(s) - PLAYER_BAR_H - 6})
 	}
-	ui.spacer(ui.px(16))
+	ui.spacer(ui.px(pad))
 }
 
-TIME_PAD :: 8 // between the times and the progress bar
-OUTPUT_GAP :: 12
-VOLUME_W :: 110
-VOLUME_H :: 28 // the slider takes presses this far around its bar
+TRANSPORT_BUTTON :: 36
+TRANSPORT_MAX :: 580 // includes both counters
+TIME_PAD :: 5
+SLIDER_PAD :: 6 // keep the whole handle inside the hit area at both ends
+OUTPUT_GAP :: 6
+VOLUME_INLINE_AT :: 900
+VOLUME_BUTTON :: 36
+VOLUME_W :: 104
+VOLUME_H :: 28
 
 // clock formats seconds as m:ss, or h:mm:ss from an hour.
 clock :: proc(seconds: f64) -> string {
@@ -1298,8 +1310,8 @@ draw_progress :: proc(s: ^State, position, duration: f64, active: bool) {
 	slider := ui.column("progress", {.Clickable} if active else {}, ui.fill(), ui.fill())
 	ui.accessible(slider, .Slider, "Position", cat(clock(position), " of ", clock(duration)))
 	sig := ui.signal(slider)
-	if active && duration > 0 && slider.rect.w > 0 && (sig.held || sig.released) {
-		frac := clamp((sig.mouse.x - slider.rect.x) / slider.rect.w, 0, 1)
+	if active && duration > 0 && slider.rect.w > 2 * SLIDER_PAD && (sig.held || sig.released) {
+		frac := slider_fraction(sig)
 		pb.drag_seconds = f64(frac) * duration
 		pb.dragging = !sig.released
 		if sig.released {
@@ -1308,13 +1320,38 @@ draw_progress :: proc(s: ^State, position, duration: f64, active: bool) {
 	} else if !sig.held {
 		pb.dragging = false
 	}
-	frac := progress_fraction(playback_position(s), duration)
-	ui.spacer(ui.px(6))
-	ui.radius(2)
-	ui.set_next_background(SURFACE_ACTIVE)
-	ui.row("", {.Draw_Background}, ui.fill(), ui.px(4))
-	ui.set_next_background(mix(SECONDARY, ACCENT, max(slider.hot_t, slider.active_t)))
-	ui.box_make("", {.Draw_Background}, ui.pct(frac, 1), ui.fill())
+	draw_slider(slider, progress_fraction(playback_position(s), duration), active)
+}
+
+slider_fraction :: proc(sig: ui.Signal) -> f32 {
+	r := sig.box.rect
+	return clamp((sig.mouse.x - r.x - SLIDER_PAD) / (r.w - 2 * SLIDER_PAD), 0, 1)
+}
+
+// The zero-width column follows the fill in layout, so the handle lands
+// on its end even on the first frame and at either limit.
+draw_slider :: proc(slider: ^ui.Box, fraction: f32, enabled: bool) {
+	slider.pad.x = SLIDER_PAD
+	hot := max(slider.hot_t, slider.active_t)
+	ui.spacer(ui.fill())
+	{
+		ui.set_next_radius(2)
+		ui.set_next_background({1, 1, 1, 0.065})
+		ui.row("", {.Draw_Background}, ui.fill(), ui.px(4))
+		if enabled {
+			ui.set_next_radius(2)
+			ui.set_next_background(mix(NAV_TEXT, ACCENT, hot))
+			ui.box_make("", {.Draw_Background}, ui.pct(fraction, 1), ui.fill())
+			ui.column("", {}, ui.px(0), ui.fill())
+			r := 5 + hot
+			ui.set_next_radius(r)
+			ui.set_next_shadow({blur = 3, y = 1, alpha = 0.45})
+			ui.set_next_background(TEXT)
+			handle := ui.box_make("", {.Floating_X, .Floating_Y, .Draw_Shadow, .Draw_Background}, ui.px(2 * r), ui.px(2 * r))
+			handle.fixed_pos = {-r, 2 - r}
+		}
+	}
+	ui.spacer(ui.fill())
 }
 
 PLAY_SIZE :: 44
@@ -1331,10 +1368,10 @@ play_button :: proc(playing: bool) -> ui.Signal {
 }
 
 skip_button :: proc(id: string, forward: bool) -> ui.Signal {
-	ui.column("", {.Center_Children}, ui.px(36), ui.fill()) // level with the taller play button
+	ui.column("", {.Center_Children}, ui.px(TRANSPORT_BUTTON), ui.fill()) // level with the taller play button
 	ui.text_style(.Icon_Fill, 18, SECONDARY)
 	icon := text.ICON_SKIP_FORWARD if forward else text.ICON_SKIP_BACK
-	b := ui.box_make(id, {.Clickable, .Focusable, .Draw_Text, .Draw_Hot_Effects, .Draw_Active_Effects}, ui.px(36), ui.px(36))
+	b := ui.box_make(id, {.Clickable, .Focusable, .Draw_Text, .Draw_Hot_Effects, .Draw_Active_Effects}, ui.px(TRANSPORT_BUTTON), ui.px(TRANSPORT_BUTTON))
 	b.label = icon
 	ui.accessible(b, .Button, "Next" if forward else "Previous")
 	return ui.signal(b)
@@ -1342,37 +1379,74 @@ skip_button :: proc(id: string, forward: bool) -> ui.Signal {
 
 // toggle_button is a transport button lit while on.
 toggle_button :: proc(id, icon, name, value: string, on: bool) -> ui.Signal {
-	ui.column("", {.Center_Children}, ui.px(36), ui.fill()) // level with the taller play button
+	ui.column("", {.Center_Children}, ui.px(TRANSPORT_BUTTON), ui.fill()) // level with the taller play button
 	ui.text_style(.Icon, 18, ACCENT if on else SECONDARY)
-	b := ui.box_make(id, {.Clickable, .Focusable, .Draw_Text, .Draw_Hot_Effects, .Draw_Active_Effects}, ui.px(36), ui.px(36))
+	b := ui.box_make(id, {.Clickable, .Focusable, .Draw_Text, .Draw_Hot_Effects, .Draw_Active_Effects}, ui.px(TRANSPORT_BUTTON), ui.px(TRANSPORT_BUTTON))
 	b.label = icon
 	ui.accessible(b, .Button, name, value)
 	return ui.signal(b)
 }
 
-// draw_volume is a slider: press or drag along it to set the volume. A
-// press and release in one frame still counts, at the release.
-draw_volume :: proc(s: ^State, width: f32) {
-	ui.column("", {}, ui.px(width), ui.fill())
-	ui.spacer(ui.fill())
-	{
-		slider := ui.column("volume", {.Clickable}, ui.fill(), ui.px(VOLUME_H))
-		ui.accessible(slider, .Slider, "Volume", cat(num(int(math.round(s.settings.volume * 100))), "%"))
-		sig := ui.signal(slider)
-		if (sig.held || sig.released) && slider.rect.w > 0 {
-			playback_set_volume(s, clamp((sig.mouse.x - slider.rect.x) / slider.rect.w, 0, 1), sig.released)
-		}
-		ui.spacer(ui.fill())
-		{
-			ui.radius(2)
-			ui.set_next_background(SURFACE_ACTIVE)
-			ui.row("", {.Draw_Background}, ui.fill(), ui.px(4))
-			ui.set_next_background(mix(SECONDARY, ACCENT, max(slider.hot_t, slider.active_t)))
-			ui.box_make("", {.Draw_Background}, ui.pct(s.settings.volume, 1), ui.fill())
-		}
-		ui.spacer(ui.fill())
+volume_icon :: proc(volume: f32) -> string {
+	if volume == 0 {
+		return text.ICON_SPEAKER_SLASH
 	}
-	ui.spacer(ui.fill())
+	return text.ICON_SPEAKER_LOW if volume < 0.5 else text.ICON_SPEAKER_HIGH
+}
+
+draw_volume :: proc(s: ^State, compact: bool, anchor: [2]f32) {
+	if !compact {
+		ui.text_style(.Icon, 17, SECONDARY)
+		ui.set_next_text_align(.Center)
+		icon := ui.label("", ui.px(VOLUME_BUTTON), ui.fill())
+		volume_slider(s, VOLUME_W)
+		icon.label = volume_icon(s.settings.volume)
+		return
+	}
+
+	MENU :: "volume_menu"
+	WIDTH :: 196
+	ui.radius(VOLUME_BUTTON / 2)
+	color := ACCENT if ui.menu_is_open(MENU) else SECONDARY
+	b, sig := icon_button("volume_button", "", .Icon, "Volume", color, 1, VOLUME_BUTTON, {.Focusable}, 18)
+	if sig.clicked {
+		ui.open_menu(MENU, anchor - {WIDTH, 0}, up = true)
+	}
+	if ui.menu_is_open(MENU) {
+		for ui.take_key(.Left) || ui.take_key(.Down) {
+			playback_set_volume(s, max(s.settings.volume - VOLUME_STEP, 0), true)
+		}
+		for ui.take_key(.Right) || ui.take_key(.Up) {
+			playback_set_volume(s, min(s.settings.volume + VOLUME_STEP, 1), true)
+		}
+	} else {
+		ui.tooltip(sig, "Volume")
+	}
+	if ui.menu(MENU, WIDTH) {
+		ui.row("", {}, ui.fill(), ui.px(VOLUME_H))
+		ui.spacer(ui.px(10))
+		volume_slider(s, 128)
+		ui.spacer(ui.px(8))
+		ui.text_style(.Medium, 12, TEXT)
+		ui.set_next_text_align(.Right)
+		ui.label(volume_percent(s), ui.px(40), ui.fill())
+	}
+	b.label = volume_icon(s.settings.volume)
+}
+
+volume_percent :: proc(s: ^State) -> string {
+	return cat(num(int(math.round(s.settings.volume * 100))), "%")
+}
+
+volume_slider :: proc(s: ^State, width: f32) {
+	ui.column("", {.Center_Children}, ui.px(width), ui.fill())
+	slider := ui.column("volume", {.Clickable}, ui.fill(), ui.px(VOLUME_H))
+	sig := ui.signal(slider)
+	if (sig.held || sig.released) && slider.rect.w > 2 * SLIDER_PAD {
+		playback_set_volume(s, slider_fraction(sig), sig.released)
+	}
+	ui.accessible(slider, .Slider, "Volume", volume_percent(s))
+	draw_slider(slider, s.settings.volume, true)
 }
 
 play :: proc(s: ^State, i: int) {

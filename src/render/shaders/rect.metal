@@ -273,7 +273,7 @@ vertex Blur_In blur_vertex(uint vid [[vertex_id]]) {
 }
 
 // Into a target half the source's size: the centre and four diagonal taps,
-// each a bilinear average of four texels. half_pixel is half a source texel.
+// each a bilinear average of four texels. The step here is one source texel.
 fragment float4 blur_down(Blur_In in [[stage_in]],
                           texture2d<float> src [[texture(0)]],
                           constant float2 &half_pixel [[buffer(0)]]) {

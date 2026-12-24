@@ -17,7 +17,7 @@
 // frames do too.
 //
 // A backdrop blurs as on Metal (see render.odin and docs/renderer.md): a
-// render pass draws the batches under it into the scene image at half size,
+// render pass draws the batches under it into the scene image at reduced size,
 // then the dual filter's passes go down and up the float levels, all in the
 // frame's command buffer ahead of the drawable's pass. Each offscreen pass
 // waits for the reads of its image before writing it and makes its writes
@@ -124,8 +124,7 @@ Gpu :: struct {
 	// The backdrop. scene_pass draws into the scene image, in the
 	// drawable's format, and blur_pass into the levels, RGBA16 float; both
 	// leave their image ready to sample. The images are made for the
-	// region's size and kept until it changes, with the blur in levels[0]
-	// kept for blurred_hash.
+	// region's size and kept until it changes, with the blur kept for blurred_hash.
 	scene_pass:       vk.RenderPass,
 	blur_pass:        vk.RenderPass,
 	blur_layout:      vk.PipelineLayout,
@@ -138,8 +137,7 @@ Gpu :: struct {
 	levels:           [MAX_BLUR_LEVELS]Blur_Image,
 	level_count:      int,
 	level_size:       [MAX_BLUR_LEVELS + 1][2]int, // the scene's, then the levels
-	region_size:      [2]int, // in the drawable's pixels
-	blurred_hash:     u64, // Backdrop_Pass.hash of what levels[0] holds, 0 for nothing
+	blurred_hash:     u64, // Backdrop_Pass.hash of the cached blur, 0 for nothing
 	samplers:         [2]vk.Sampler, // linear with mips, nearest
 	pool:             vk.CommandPool,
 	descriptors:      vk.DescriptorPool,
@@ -1495,7 +1493,7 @@ draw_batches :: proc(r: ^Renderer, cmd: vk.CommandBuffer, f: ^Gpu_Frame, pipelin
 }
 
 // encode_backdrop records the batches before the backdrop into the scene
-// image at half size and the blur down its levels and back up, and returns
+// image at reduced size and the blur down its levels and back up, and returns
 // the set of the level the backdrop samples and the draw calls it took.
 // When what the blur reads hasn't changed since it last ran, it returns
 // that blur as it is and records nothing. 0 if there's no blur to sample.
@@ -1504,11 +1502,11 @@ encode_backdrop :: proc(r: ^Renderer, cmd: vk.CommandBuffer, f: ^Gpu_Frame) -> (
 	g := &r.gpu
 	bd := r.backdrop
 	w, h := int(bd.region.z - bd.region.x), int(bd.region.w - bd.region.y)
-	if g.scene_pipeline == 0 || g.blur_down == 0 || g.blur_up == 0 || !backdrop_textures(r, w, h, bd.levels - 1) {
+	if g.scene_pipeline == 0 || g.blur_down == 0 || g.blur_up == 0 || !backdrop_textures(r, bd.scene_size, bd.downs) {
 		return 0, 0
 	}
 	if bd.hash == g.blurred_hash {
-		return g.levels[0].set, 0
+		return g.levels[bd.result].set, 0
 	}
 	scene := g.level_size[0]
 	extent := vk.Extent2D{u32(scene.x), u32(scene.y)}
@@ -1528,23 +1526,21 @@ encode_backdrop :: proc(r: ^Renderer, cmd: vk.CommandBuffer, f: ^Gpu_Frame) -> (
 	draw_calls = draw_batches(r, cmd, f, g.scene_pipeline, r.batches[:bd.batch], extent, target, origin, r.textures[0].gpu.set)
 	vk.CmdEndRenderPass(cmd)
 
-	// Drawing the scene at half size was the first halving.
 	src := g.scene
-	for i in 0 ..< bd.levels - 1 {
-		blur_pass(r, cmd, f, g.blur_down, src, g.levels[i], g.level_size[i], g.level_size[i + 1])
+	for i in 0 ..< bd.downs {
+		blur_pass(r, cmd, f, g.blur_down, src, g.levels[i], blur_step(g.level_size[i], true), g.level_size[i + 1])
 		src = g.levels[i]
 	}
-	for i := bd.levels - 2; i > 0; i -= 1 {
-		blur_pass(r, cmd, f, g.blur_up, g.levels[i], g.levels[i - 1], g.level_size[i + 1], g.level_size[i])
+	if i := bd.downs - 1; i > 0 {
+		blur_pass(r, cmd, f, g.blur_up, g.levels[i], g.levels[i - 1], blur_step(g.level_size[i + 1], false), g.level_size[i])
 	}
 	g.blurred_hash = bd.hash
-	return g.levels[0].set, draw_calls + 2 * bd.levels - 3
+	return g.levels[bd.result].set, draw_calls + bd.downs + int(bd.downs > 1)
 }
 
-// blur_pass records one pass of the dual filter from src, src_size texels,
-// into dst, dst_size texels.
+// blur_pass records one pass of the dual filter from src into dst.
 @(private)
-blur_pass :: proc(r: ^Renderer, cmd: vk.CommandBuffer, f: ^Gpu_Frame, pipeline: vk.Pipeline, src, dst: Blur_Image, src_size, dst_size: [2]int) {
+blur_pass :: proc(r: ^Renderer, cmd: vk.CommandBuffer, f: ^Gpu_Frame, pipeline: vk.Pipeline, src, dst: Blur_Image, step: [2]f32, dst_size: [2]int) {
 	g := &r.gpu
 	extent := vk.Extent2D{u32(dst_size.x), u32(dst_size.y)}
 	pass := vk.RenderPassBeginInfo {
@@ -1561,8 +1557,8 @@ blur_pass :: proc(r: ^Renderer, cmd: vk.CommandBuffer, f: ^Gpu_Frame, pipeline: 
 	vk.CmdBindPipeline(cmd, .GRAPHICS, pipeline)
 	sets := [2]vk.DescriptorSet{f.set, src.set}
 	vk.CmdBindDescriptorSets(cmd, .GRAPHICS, g.blur_layout, 0, len(sets), &sets[0], 0, nil)
-	half_pixel := [2]f32{0.5 / f32(src_size.x), 0.5 / f32(src_size.y)}
-	vk.CmdPushConstants(cmd, g.blur_layout, {.FRAGMENT}, 0, size_of(half_pixel), &half_pixel)
+	step := step
+	vk.CmdPushConstants(cmd, g.blur_layout, {.FRAGMENT}, 0, size_of(step), &step)
 	vk.CmdDraw(cmd, 3, 1, 0, 0)
 	vk.CmdEndRenderPass(cmd)
 }
@@ -1577,22 +1573,21 @@ backdrop_release :: proc(g: ^Gpu) {
 		free_blur_image(g, &l)
 	}
 	g.level_count = 0
-	g.region_size = {}
 	g.blurred_hash = 0
 }
 
-// backdrop_textures makes the scene image for a region w by h pixels and
+// backdrop_textures makes the scene image at scene_size and
 // the needed levels under it, unless they're already ready.
 @(private)
-backdrop_textures :: proc(r: ^Renderer, w, h, needed: int) -> bool {
+backdrop_textures :: proc(r: ^Renderer, scene_size: [2]int, needed: int) -> bool {
 	g := &r.gpu
-	if g.scene.image != 0 && g.region_size == {w, h} && g.level_count >= needed {
+	if g.scene.image != 0 && g.level_size[0] == scene_size && g.level_count >= needed {
 		return true
 	}
 	// Frames in flight may still sample the old ones. This happens when the
 	// window or the bar changes size, not frame to frame.
 	backdrop_release(g)
-	g.level_size[0] = {max((w + 1) / 2, 1), max((h + 1) / 2, 1)}
+	g.level_size[0] = scene_size
 	ok := make_blur_image(g, &g.scene, g.format, g.scene_pass, g.level_size[0])
 	for i in 0 ..< needed {
 		size := g.level_size[i]
@@ -1600,7 +1595,6 @@ backdrop_textures :: proc(r: ^Renderer, w, h, needed: int) -> bool {
 		ok &&= make_blur_image(g, &g.levels[i], .R16G16B16A16_SFLOAT, g.blur_pass, g.level_size[i + 1])
 	}
 	if ok {
-		g.region_size = {w, h}
 		g.level_count = needed
 	} else {
 		log.error("render: can't make the backdrop's images")

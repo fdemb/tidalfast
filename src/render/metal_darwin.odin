@@ -16,15 +16,14 @@ Gpu :: struct {
 	pipeline:  id, // id<MTLRenderPipelineState>
 	blur_down: id, // the dual filter's halving pass, into RGBA16Float
 	blur_up:   id, // and its doubling pass
-	// The backdrop's region of the frame at half size, then the blur's
+	// The backdrop's region of the frame at reduced size, then the blur's
 	// levels, each half the one before. Made for the region's size and kept
-	// until it changes, with the blur in levels[0] kept for blurred_hash.
+	// until it changes, with the blur kept for blurred_hash.
 	scene:       id, // id<MTLTexture>, the drawable's format
 	levels:      [MAX_BLUR_LEVELS]id,
 	level_count: int,
 	level_size:  [MAX_BLUR_LEVELS + 1][2]int, // the scene's, then the levels
-	region_size: [2]int, // in the drawable's pixels
-	blurred_hash: u64, // Backdrop_Pass.hash of what levels[0] holds, 0 for nothing
+	blurred_hash: u64, // Backdrop_Pass.hash of the cached blur, 0 for nothing
 	// Triple buffering. Each frame writes into buffers[slot] while the GPU may
 	// still read the other two. in_flight[slot] is the retained command buffer
 	// that last read buffers[slot]; begin_frame waits for it before writing.
@@ -436,7 +435,7 @@ draw_batches :: proc(r: ^Renderer, enc: id, batches: []Batch, target: [4]f32, sc
 }
 
 // encode_backdrop draws the batches before the backdrop into the scene
-// texture at half size, blurs it down its levels and back up, and returns
+// texture at reduced size, blurs it down its levels and back up, and returns
 // the level the backdrop samples and the draw calls it took. When what the
 // blur reads hasn't changed since it last ran, it returns that blur as it
 // is and draws nothing.
@@ -445,11 +444,11 @@ encode_backdrop :: proc(r: ^Renderer, cmd: id) -> (blurred: id, draw_calls: int)
 	g := &r.gpu
 	bd := r.backdrop
 	w, h := int(bd.region.z - bd.region.x), int(bd.region.w - bd.region.y)
-	if g.blur_down == nil || !backdrop_textures(r, w, h, bd.levels - 1) {
+	if g.blur_down == nil || !backdrop_textures(r, bd.scene_size, bd.downs) {
 		return nil, 0
 	}
 	if bd.hash == g.blurred_hash {
-		return g.levels[0], 0
+		return g.levels[bd.result], 0
 	}
 	scene := g.level_size[0]
 	enc := begin_pass(cmd, g.scene, r.clear)
@@ -457,33 +456,31 @@ encode_backdrop :: proc(r: ^Renderer, cmd: id) -> (blurred: id, draw_calls: int)
 	draw_calls = draw_batches(r, enc, r.batches[:bd.batch], {bd.region.x, bd.region.y, f32(w), f32(h)}, scale, nil)
 	send(enc, sels.end_encoding)
 
-	// Drawing the scene at half size was the first halving.
 	src := g.scene
-	for i in 0 ..< bd.levels - 1 {
-		blur_pass(cmd, g.blur_down, src, g.levels[i], g.level_size[i])
+	for i in 0 ..< bd.downs {
+		blur_pass(cmd, g.blur_down, src, g.levels[i], blur_step(g.level_size[i], true))
 		src = g.levels[i]
 	}
-	for i := bd.levels - 2; i > 0; i -= 1 {
-		blur_pass(cmd, g.blur_up, g.levels[i], g.levels[i - 1], g.level_size[i + 1])
+	if i := bd.downs - 1; i > 0 {
+		blur_pass(cmd, g.blur_up, g.levels[i], g.levels[i - 1], blur_step(g.level_size[i + 1], false))
 	}
 	g.blurred_hash = bd.hash
-	return g.levels[0], draw_calls + 2 * bd.levels - 3
+	return g.levels[bd.result], draw_calls + bd.downs + int(bd.downs > 1)
 }
 
-// blur_pass draws one pass of the dual filter from src, src_size texels,
-// into dst.
+// blur_pass draws one pass of the dual filter from src into dst.
 @(private)
-blur_pass :: proc(cmd, pipeline, src, dst: id, src_size: [2]int) {
+blur_pass :: proc(cmd, pipeline, src, dst: id, step: [2]f32) {
 	pass := send(sels.render_pass_descriptor_class, sels.render_pass_descriptor)
 	color := send_uint(send(pass, sels.color_attachments), sels.object_at_indexed_subscript, 0)
 	send_id(color, sels.set_texture, dst)
 	send_uint(color, sels.set_load_action, uint(MTL.LoadAction.DontCare))
 	send_uint(color, sels.set_store_action, uint(MTL.StoreAction.Store))
 	enc := send_id(cmd, sels.render_command_encoder, pass)
-	half_pixel := [2]f32{0.5 / f32(src_size.x), 0.5 / f32(src_size.y)}
 	send_id(enc, sels.set_render_pipeline_state, pipeline)
 	msg_proc(proc "c" (id, SEL, id, uint))(enc, sels.set_fragment_texture, src, 0)
-	msg_proc(proc "c" (id, SEL, rawptr, uint, uint))(enc, sels.set_fragment_bytes, &half_pixel, size_of(half_pixel), 0)
+	step := step
+	msg_proc(proc "c" (id, SEL, rawptr, uint, uint))(enc, sels.set_fragment_bytes, &step, size_of(step), 0)
 	msg_proc(proc "c" (id, SEL, uint, uint, uint))(enc, sels.draw_primitives, uint(MTL.PrimitiveType.Triangle), 0, 3)
 	send(enc, sels.end_encoding)
 }
@@ -497,21 +494,20 @@ backdrop_release :: proc(g: ^Gpu) {
 		t = nil
 	}
 	g.level_count = 0
-	g.region_size = {}
 	g.blurred_hash = 0
 }
 
-// backdrop_textures makes the scene texture for a region w by h pixels
+// backdrop_textures makes the scene texture at scene_size
 // and the needed levels under it, unless they're already ready.
 @(private)
-backdrop_textures :: proc(r: ^Renderer, w, h, needed: int) -> bool {
+backdrop_textures :: proc(r: ^Renderer, scene_size: [2]int, needed: int) -> bool {
 	g := &r.gpu
-	if g.scene != nil && g.region_size == {w, h} && g.level_count >= needed {
+	if g.scene != nil && g.level_size[0] == scene_size && g.level_count >= needed {
 		return true
 	}
 	backdrop_release(g)
 	pixel_format := msg_proc(proc "c" (id, SEL) -> MTL.PixelFormat)(g.layer, sel_registerName("pixelFormat"))
-	g.level_size[0] = {max((w + 1) / 2, 1), max((h + 1) / 2, 1)}
+	g.level_size[0] = scene_size
 	g.scene = render_texture(r, pixel_format, g.level_size[0].x, g.level_size[0].y)
 	ok := g.scene != nil
 	for i in 0 ..< needed {
@@ -521,7 +517,6 @@ backdrop_textures :: proc(r: ^Renderer, w, h, needed: int) -> bool {
 		ok &&= g.levels[i] != nil
 	}
 	if ok {
-		g.region_size = {w, h}
 		g.level_count = needed
 	}
 	return ok
