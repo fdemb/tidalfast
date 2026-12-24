@@ -45,6 +45,7 @@ State :: struct {
 	data:         Data,
 	settings:     Settings,
 	volume_before_override: Maybe(f32),
+	volume_before_mute: f32,
 	playback:     Playback,
 	search:       Search,
 	pending:      Pending, // what the frame being built asked for, done after it

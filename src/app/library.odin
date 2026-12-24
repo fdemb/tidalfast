@@ -1417,16 +1417,12 @@ volume_icon :: proc(volume: f32) -> string {
 
 draw_volume :: proc(s: ^State, compact: bool, anchor: [2]f32) {
 	if !compact {
-		ui.text_style(.Icon, 17, SECONDARY)
-		ui.set_next_text_align(.Center)
-		icon := ui.label("", ui.px(VOLUME_BUTTON), ui.fill())
-		volume_slider(s, VOLUME_W)
-		icon.label = volume_icon(s.settings.volume)
+		volume_controls(s, VOLUME_BUTTON, VOLUME_W)
 		return
 	}
 
 	MENU :: "volume_menu"
-	WIDTH :: 196
+	WIDTH :: 196 + VOLUME_H
 	ui.radius(VOLUME_BUTTON / 2)
 	color := ACCENT if ui.menu_is_open(MENU) else SECONDARY
 	b, sig := icon_button("volume_button", "", .Icon, "Volume", color, 1, VOLUME_BUTTON, {.Focusable}, 18)
@@ -1444,9 +1440,10 @@ draw_volume :: proc(s: ^State, compact: bool, anchor: [2]f32) {
 		ui.tooltip(sig, "Volume")
 	}
 	if ui.menu(MENU, WIDTH) {
-		ui.row("", {}, ui.fill(), ui.px(VOLUME_H))
+		// Give the controls their own focus group so arrow keys adjust volume.
+		ui.row("volume_controls", {}, ui.fill(), ui.px(VOLUME_H))
 		ui.spacer(ui.px(10))
-		volume_slider(s, 128)
+		volume_controls(s, VOLUME_H, 128)
 		ui.spacer(ui.px(8))
 		ui.text_style(.Medium, 12, TEXT)
 		ui.set_next_text_align(.Right)
@@ -1459,13 +1456,35 @@ volume_percent :: proc(s: ^State) -> string {
 	return cat(num(int(math.round(s.settings.volume * 100))), "%")
 }
 
-volume_slider :: proc(s: ^State, width: f32) {
+volume_controls :: proc(s: ^State, side, width: f32) {
+	ui.radius(side / 2)
+	muted := s.settings.volume == 0
+	name := "Unmute" if muted else "Mute"
+	flags := ui.Box_Flags{.Focusable}
+	if output_on(s) {
+		name = "Volume bypassed in bit-perfect mode"
+		flags += {.Disabled}
+	}
+	icon, button := icon_button("mute", "", .Icon, name, SECONDARY, 1, side, flags, 17)
+	if button.clicked {
+		if muted {
+			level := s.volume_before_mute
+			playback_set_volume(s, level if level > 0 else VOLUME_DEFAULT, true)
+		} else {
+			s.volume_before_mute = s.settings.volume
+			playback_set_volume(s, 0, true)
+		}
+		ui.data_changed()
+	}
+	ui.tooltip(button, name)
+
 	ui.column("", {.Center_Children}, ui.px(width), ui.fill())
 	slider := ui.column("volume", {.Clickable}, ui.fill(), ui.px(VOLUME_H))
 	sig := ui.signal(slider)
 	if (sig.held || sig.released) && slider.rect.w > 2 * SLIDER_PAD {
 		playback_set_volume(s, slider_fraction(slider, sig.mouse.x), sig.released)
 	}
+	icon.label = volume_icon(s.settings.volume)
 	ui.accessible(slider, .Slider, "Volume", volume_percent(s))
 	draw_slider(slider, s.settings.volume, true)
 }

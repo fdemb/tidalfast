@@ -536,3 +536,36 @@ seek_preview_follows_pointer_without_seeking :: proc(t: ^testing.T) {
 	tip = find_box(s.ui.floating_root, "seek_preview")
 	testing.expect(t, tip != nil && tip.label == "0:00" && s.playback.drag_seconds == 0)
 }
+
+@(test)
+mute_restores_the_volume_in_both_layouts :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
+	s := library_state(true)
+	defer library_state_free(s)
+	s.settings.volume = 0.37
+	f := Frame{size = {1100, 620}}
+	library_frame(t, s, &f)
+	if _, ok := access_node(s, "Mute"); !testing.expect(t, ok) {
+		return
+	}
+	down, up := left_click(s, "Mute")
+	library_frame(t, s, &f, down, up)
+	testing.expect_value(t, s.settings.volume, 0)
+	f.size.x = 480
+	library_frame(t, s, &f)
+	library_frame(t, s, &f, press(s, "Volume"))
+	library_frame(t, s, &f, press(s, "Unmute"))
+	testing.expect_value(t, s.settings.volume, 0.37)
+	testing.expect(t, s.ui.menu_open)
+	library_frame(t, s, &f, key(.Right))
+	level := s.settings.volume
+	testing.expect_value(t, level, 0.37 + app.VOLUME_STEP)
+	library_frame(t, s, &f, press(s, "Mute"))
+	testing.expect_value(t, s.settings.volume, 0)
+	library_frame(t, s, &f)
+	library_frame(t, s, &f, press(s, "Unmute"))
+	testing.expect_value(t, s.settings.volume, level)
+}
