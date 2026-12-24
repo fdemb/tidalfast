@@ -1437,7 +1437,9 @@ draw_volume :: proc(s: ^State, compact: bool, anchor: [2]f32) {
 			playback_set_volume(s, min(s.settings.volume + VOLUME_STEP, 1), true)
 		}
 	} else {
-		ui.tooltip(sig, "Volume")
+		if !volume_tip(s, b) {
+			ui.tooltip(sig, "Volume")
+		}
 	}
 	if ui.menu(MENU, WIDTH) {
 		// Give the controls their own focus group so arrow keys adjust volume.
@@ -1454,6 +1456,17 @@ draw_volume :: proc(s: ^State, compact: bool, anchor: [2]f32) {
 
 volume_percent :: proc(s: ^State) -> string {
 	return cat(num(int(math.round(s.settings.volume * 100))), "%")
+}
+
+volume_tip :: proc(s: ^State, anchor: ^ui.Box, held := false) -> bool {
+	if s.ui.menu_open || output_on(s) || (!held && s.ui.time >= s.volume_tip_until) {
+		return false
+	}
+	slider_tip("volume_preview", anchor, volume_percent(s))
+	if !held {
+		ui.wake_at(s.volume_tip_until)
+	}
+	return true
 }
 
 volume_controls :: proc(s: ^State, side, width: f32) {
@@ -1476,13 +1489,15 @@ volume_controls :: proc(s: ^State, side, width: f32) {
 		}
 		ui.data_changed()
 	}
-	ui.tooltip(button, name)
 
 	ui.column("", {.Center_Children}, ui.px(width), ui.fill())
 	slider := ui.column("volume", {.Clickable}, ui.fill(), ui.px(VOLUME_H))
 	sig := ui.signal(slider)
 	if (sig.held || sig.released) && slider.rect.w > 2 * SLIDER_PAD {
 		playback_set_volume(s, slider_fraction(slider, sig.mouse.x), sig.released)
+	}
+	if !volume_tip(s, slider, sig.held) {
+		ui.tooltip(button, name)
 	}
 	icon.label = volume_icon(s.settings.volume)
 	ui.accessible(slider, .Slider, "Volume", volume_percent(s))

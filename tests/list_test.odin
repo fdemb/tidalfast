@@ -569,3 +569,31 @@ mute_restores_the_volume_in_both_layouts :: proc(t: ^testing.T) {
 	library_frame(t, s, &f, press(s, "Unmute"))
 	testing.expect_value(t, s.settings.volume, level)
 }
+
+@(test)
+volume_percentage_tracks_adjustments_then_expires :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
+	s := library_state(true)
+	defer library_state_free(s)
+	f := Frame{size = {1100, 620}}
+	library_frame(t, s, &f)
+	r := find_box(s.ui.root, "volume").rect
+	x, y := r.x + r.w / 2, r.y + r.h / 2
+	library_frame(t, s, &f, {kind = .Mouse_Down, x = x, y = y, button = .Left})
+	tip := find_box(s.ui.floating_root, "volume_preview")
+	testing.expect(t, tip != nil && tip.label == "50%" && tip.rect.y + tip.rect.h < r.y)
+	library_frame(t, s, &f, {kind = .Mouse_Up, x = x, y = y, button = .Left})
+	testing.expect(t, s.ui.wake > f.now)
+	library_frame(t, s, &f, dt = 2)
+	testing.expect(t, find_box(s.ui.floating_root, "volume_preview") == nil)
+	f.size.x = 820
+	library_frame(t, s, &f, key(.Up, {ui.PRIMARY}))
+	library_frame(t, s, &f)
+	tip = find_box(s.ui.floating_root, "volume_preview")
+	testing.expect(t, tip != nil && tip.label == "60%")
+	library_frame(t, s, &f, press(s, "Volume"))
+	testing.expect(t, find_box(s.ui.floating_root, "volume_preview") == nil)
+}

@@ -722,6 +722,7 @@ playback_seek :: proc(s: ^State, seconds: f64) {
 playback_set_volume :: proc(s: ^State, v: f32, save: bool) {
 	pb := &s.playback
 	s.settings.volume = v
+	s.volume_tip_until = s.ui.time + 0.8 if save && !s.ui.menu_open else 0
 	if pb.player != nil && v != pb.volume_sent {
 		audio.set_volume(pb.player, v)
 		pb.volume_sent = v
