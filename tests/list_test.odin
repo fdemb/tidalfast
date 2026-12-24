@@ -617,6 +617,50 @@ unmute_restores_the_last_level_settled_on :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.settings.volume, level)
 }
 
+// In bit-perfect mode the volume does nothing, so its controls leave the
+// setting alone and say why.
+@(test)
+bypassed_volume_says_why_and_changes_nothing :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
+	s := library_state(true)
+	defer library_state_free(s)
+	s.settings.volume = 0.6
+	s.settings.bit_perfect = true
+	for width in ([]f32{1100, 480}) {
+		f := Frame{size = {width, 620}}
+		library_frame(t, s, &f)
+		b := find_box(s.ui.root, "volume_bypassed")
+		if !testing.expect(t, b != nil && find_box(s.ui.root, "mute") == nil) {
+			return
+		}
+		r := b.rect
+		x, y := r.x + r.w - 10, r.y + r.h / 2
+		expect_reason :: proc(t: ^testing.T, s: ^app.State, f: ^Frame, loc := #caller_location) {
+			library_frame(t, s, f)
+			tip := find_box(s.ui.floating_root, "volume_preview")
+			if testing.expect(t, tip != nil, loc = loc) {
+				testing.expect_value(t, tip.label, app.VOLUME_BYPASS, loc = loc)
+				testing.expect(t, tip.rect.x >= 0 && tip.rect.x + tip.rect.w <= f.size.x, loc = loc)
+			}
+			testing.expect(t, !s.ui.menu_open, loc = loc)
+			testing.expect_value(t, s.settings.volume, 0.6, loc = loc)
+			library_frame(t, s, f, dt = 3)
+			library_frame(t, s, f)
+			testing.expect(t, find_box(s.ui.floating_root, "volume_preview") == nil, loc = loc)
+		}
+		library_frame(t, s, &f, {kind = .Mouse_Move, x = x, y = y}, {kind = .Mouse_Down, x = x, y = y, button = .Left})
+		library_frame(t, s, &f, {kind = .Mouse_Up, x = x, y = y, button = .Left})
+		expect_reason(t, s, &f)
+		library_frame(t, s, &f, {kind = .Scroll, x = x, y = y, dy = -5})
+		expect_reason(t, s, &f)
+		library_frame(t, s, &f, key(.Down, {ui.PRIMARY}))
+		expect_reason(t, s, &f)
+	}
+}
+
 @(test)
 volume_percentage_tracks_adjustments_then_expires :: proc(t: ^testing.T) {
 	arena: mem.Dynamic_Arena

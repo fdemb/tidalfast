@@ -310,11 +310,11 @@ library_shortcuts :: proc(s: ^State) {
 		ui.data_changed()
 	}
 	for ui.take_key(.Up, {ui.PRIMARY}) {
-		playback_set_volume(s, min(s.settings.volume + VOLUME_STEP, 1))
+		step_volume(s, VOLUME_STEP)
 		ui.data_changed()
 	}
 	for ui.take_key(.Down, {ui.PRIMARY}) {
-		playback_set_volume(s, max(s.settings.volume - VOLUME_STEP, 0))
+		step_volume(s, -VOLUME_STEP)
 		ui.data_changed()
 	}
 }
@@ -1424,8 +1424,17 @@ volume_icon :: proc(volume: f32) -> string {
 	return text.ICON_SPEAKER_LOW if volume < 0.5 else text.ICON_SPEAKER_HIGH
 }
 
+// step_volume is a press of a volume key.
+step_volume :: proc(s: ^State, step: f32) {
+	if output_on(s) {
+		show_volume_bypass(s)
+		return
+	}
+	playback_set_volume(s, clamp(s.settings.volume + step, 0, 1))
+}
+
 scroll_volume :: proc(s: ^State, dy: f32) {
-	if dy == 0 || output_on(s) {
+	if dy == 0 {
 		return
 	}
 	level := clamp(s.settings.volume + dy * (0.02 / ui.SCROLL_LINE), 0, 1)
@@ -1433,7 +1442,9 @@ scroll_volume :: proc(s: ^State, dy: f32) {
 }
 
 draw_volume :: proc(s: ^State, compact: bool, anchor: [2]f32) {
-	if compact {
+	if output_on(s) {
+		bypassed_volume(s, compact)
+	} else if compact {
 		compact_volume(s, anchor)
 	} else {
 		volume_controls(s, VOLUME_BUTTON, VOLUME_W)
@@ -1451,6 +1462,41 @@ draw_volume :: proc(s: ^State, compact: bool, anchor: [2]f32) {
 	}
 }
 
+VOLUME_BYPASS :: "Bit-perfect output bypasses the volume"
+
+// bypassed_volume stands in for the volume controls in bit-perfect mode,
+// where the volume does nothing. It is dim, has no handle, and answers a
+// click or a scroll with the reason.
+bypassed_volume :: proc(s: ^State, compact: bool) {
+	ui.set_next_radius(VOLUME_BUTTON / 2)
+	b := ui.row("volume_bypassed", {.Clickable, .Focusable, .Scroll_Adjust}, ui.px(VOLUME_BUTTON if compact else VOLUME_BUTTON + VOLUME_W), ui.fill())
+	ui.accessible(b, .Button, "Volume", VOLUME_BYPASS)
+	sig := ui.signal(b)
+	if sig.clicked || sig.scroll.y != 0 {
+		show_volume_bypass(s)
+	}
+	ui.set_next_text_align(.Center)
+	ui.set_next_font(.Icon)
+	ui.set_next_font_size(18 if compact else 17)
+	ui.set_next_text_color(DIM)
+	icon := ui.box_make("", {.Draw_Text}, ui.px(VOLUME_BUTTON), ui.fill())
+	icon.label = text.ICON_SPEAKER_HIGH
+	icon.opacity = 0.6
+	if !compact {
+		draw_slider(ui.column("", {}, ui.px(VOLUME_W), ui.fill()), 1, false)
+	}
+	if s.ui.time < s.volume_tip_until && !s.ui.menu_open {
+		slider_tip("volume_preview", b, VOLUME_BYPASS)
+		ui.wake_at(s.volume_tip_until)
+	} else {
+		ui.tooltip(sig, VOLUME_BYPASS)
+	}
+}
+
+show_volume_bypass :: proc(s: ^State) {
+	s.volume_tip_until = s.ui.time + 2
+}
+
 compact_volume :: proc(s: ^State, anchor: [2]f32) {
 	MENU :: "volume_menu"
 	WIDTH :: 196 + VOLUME_H
@@ -1463,10 +1509,10 @@ compact_volume :: proc(s: ^State, anchor: [2]f32) {
 	}
 	if ui.menu_is_open(MENU) {
 		for ui.take_key(.Left) || ui.take_key(.Down) {
-			playback_set_volume(s, max(s.settings.volume - VOLUME_STEP, 0))
+			step_volume(s, -VOLUME_STEP)
 		}
 		for ui.take_key(.Right) || ui.take_key(.Up) {
-			playback_set_volume(s, min(s.settings.volume + VOLUME_STEP, 1))
+			step_volume(s, VOLUME_STEP)
 		}
 	} else {
 		if !volume_tip(s, b) {
@@ -1491,7 +1537,7 @@ volume_percent :: proc(s: ^State) -> string {
 }
 
 volume_tip :: proc(s: ^State, anchor: ^ui.Box, held := false) -> bool {
-	if s.ui.menu_open || output_on(s) || (!held && s.ui.time >= s.volume_tip_until) {
+	if s.ui.menu_open || (!held && s.ui.time >= s.volume_tip_until) {
 		return false
 	}
 	slider_tip("volume_preview", anchor, volume_percent(s))
@@ -1505,12 +1551,7 @@ volume_controls :: proc(s: ^State, side, width: f32) {
 	ui.radius(side / 2)
 	muted := s.settings.volume == 0
 	name := "Unmute" if muted else "Mute"
-	flags := ui.Box_Flags{.Focusable, .Scroll_Adjust}
-	if output_on(s) {
-		name = "Volume bypassed in bit-perfect mode"
-		flags += {.Disabled}
-	}
-	icon, button := icon_button("mute", "", .Icon, name, SECONDARY, 1, side, flags, 17)
+	icon, button := icon_button("mute", "", .Icon, name, SECONDARY, 1, side, {.Focusable, .Scroll_Adjust}, 17)
 	if button.clicked {
 		if muted {
 			level := s.volume_before_mute
