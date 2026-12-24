@@ -572,6 +572,52 @@ mute_restores_the_volume_in_both_layouts :: proc(t: ^testing.T) {
 }
 
 @(test)
+unmute_restores_the_last_level_settled_on :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
+	s := library_state(true)
+	defer library_state_free(s)
+	s.settings.volume = 0.6
+	f := Frame{size = {1100, 620}}
+	library_frame(t, s, &f)
+	library_frame(t, s, &f, press(s, "Mute"))
+	library_frame(t, s, &f)
+	library_frame(t, s, &f, press(s, "Unmute"))
+	r := find_box(s.ui.root, "volume").rect
+	y := r.y + r.h / 2
+	drag :: proc(t: ^testing.T, s: ^app.State, f: ^Frame, y: f32, xs: ..f32) {
+		library_frame(t, s, f, {kind = .Mouse_Down, x = xs[0], y = y, button = .Left})
+		for x in xs {
+			library_frame(t, s, f, {kind = .Mouse_Move, x = x, y = y})
+		}
+		library_frame(t, s, f, {kind = .Mouse_Up, x = xs[len(xs) - 1], y = y, button = .Left})
+		library_frame(t, s, f)
+	}
+	drag(t, s, &f, y, r.x + r.w * 0.5, r.x + r.w * 0.3)
+	level := s.settings.volume
+	testing.expect(t, level > 0.2 && level < 0.4)
+	drag(t, s, &f, y, r.x + r.w * 0.3, r.x + r.w * 0.15, r.x - 20)
+	testing.expect_value(t, s.settings.volume, 0)
+	library_frame(t, s, &f, press(s, "Unmute"))
+	testing.expect_value(t, s.settings.volume, level)
+
+	// A scroll settles once it stops.
+	x := r.x + r.w / 2
+	library_frame(t, s, &f, {kind = .Mouse_Move, x = x, y = y}, {kind = .Scroll, x = x, y = y, dy = 5})
+	level = s.settings.volume
+	library_frame(t, s, &f, dt = 1)
+	for _ in 0 ..< 3 {
+		library_frame(t, s, &f, {kind = .Scroll, x = x, y = y, dy = -15})
+	}
+	testing.expect_value(t, s.settings.volume, 0)
+	library_frame(t, s, &f, dt = 1)
+	library_frame(t, s, &f, press(s, "Unmute"))
+	testing.expect_value(t, s.settings.volume, level)
+}
+
+@(test)
 volume_percentage_tracks_adjustments_then_expires :: proc(t: ^testing.T) {
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena)

@@ -731,6 +731,9 @@ playback_set_volume :: proc(s: ^State, v: f32, change := Volume_Change.Commit) {
 		return
 	}
 	s.volume_before_override = nil
+	if v > 0 && change == .Commit {
+		s.volume_before_mute = v
+	}
 	if change == .Scroll {
 		// Keep the latest value for shutdown, but write once after the gesture.
 		settings_put(&s.data.settings_store, s.settings)

@@ -1442,6 +1442,9 @@ draw_volume :: proc(s: ^State, compact: bool, anchor: [2]f32) {
 		if s.ui.time >= s.volume_save_at {
 			settings_request_flush(&s.data)
 			s.volume_save_at = 0
+			if s.settings.volume > 0 {
+				s.volume_before_mute = s.settings.volume
+			}
 		} else {
 			ui.wake_at(s.volume_save_at)
 		}

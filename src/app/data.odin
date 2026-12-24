@@ -149,6 +149,7 @@ data_start :: proc(s: ^State, shell: ^platform.Shell) {
 	}
 	d.settings_store.path = run.settings
 	s.settings, _ = settings_load(d.settings_store.path)
+	s.volume_before_mute = s.settings.volume
 	d.fake = run.mode == .Fake
 	if d.fake {
 		d.account = .Fake
