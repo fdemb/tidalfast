@@ -74,6 +74,11 @@ draw_box :: proc(u: ^State, b: ^Box, alpha: f32) {
 	if b.focus_t > 0 {
 		render.push_rect(r, rect, fade(ACCENT, a * b.focus_t), b.radius, 2)
 	}
+	if .Draw_Icon_Glow in b.flags {
+		size := b.font_size
+		disc := render.Rect{rect.x + (rect.w - size) / 2, rect.y + (rect.h - size) / 2, size, size}
+		render.push_shadow(r, disc, size / 2, size * 1.5, {}, 0, fade(b.text_color, a * 0.09))
+	}
 	if .Draw_Text in b.flags && b.label != "" && u.texts != nil {
 		draw_label(u, b, a)
 	}

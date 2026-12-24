@@ -84,6 +84,7 @@ Box_Flag :: enum u32 {
 	Draw_Border,
 	Draw_Text,
 	Draw_Shadow,
+	Draw_Icon_Glow, // soft disc behind a centred icon, in its colour
 	Draw_Hot_Effects, // hover_color fades in while hot
 	Draw_Active_Effects, // active_color fades in while pressed
 	Draw_Hot_Underline, // the label is underlined while hot

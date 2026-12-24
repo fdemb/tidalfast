@@ -1405,6 +1405,15 @@ toggle_button :: proc(id, icon, name, value: string, on: bool) -> ui.Signal {
 	b := ui.box_make(id, {.Clickable, .Focusable, .Draw_Text, .Draw_Hot_Effects, .Draw_Active_Effects}, ui.px(TRANSPORT_BUTTON), ui.px(TRANSPORT_BUTTON))
 	b.label = icon
 	ui.accessible(b, .Button, name, value)
+	if on {
+		b.flags += {.Draw_Icon_Glow}
+		ui.parent(b)
+		DOT :: 3
+		ui.set_next_background(ACCENT)
+		ui.set_next_radius(DOT / 2.0)
+		dot := ui.box_make("", {.Floating_X, .Floating_Y, .Draw_Background}, ui.px(DOT), ui.px(DOT))
+		dot.fixed_pos = {(TRANSPORT_BUTTON - DOT) / 2.0, TRANSPORT_BUTTON - DOT - 3}
+	}
 	return ui.signal(b)
 }
 

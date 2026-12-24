@@ -645,3 +645,32 @@ scroll_adjusts_only_the_target_volume_without_momentum :: proc(t: ^testing.T) {
 	st, ok = app.settings_load(path)
 	testing.expect(t, ok && st.volume == 0)
 }
+
+@(test)
+transport_indicators_follow_shuffle_and_repeat :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
+	s := library_state(true)
+	defer library_state_free(s)
+	f := Frame{size = {480, 520}}
+	for mode in ([]audio.Repeat{.Off, .All, .One, .Off}) {
+		s.settings.shuffle = mode == .All
+		s.settings.repeat = mode
+		library_frame(t, s, &f)
+		bar := find_box(s.ui.root, "transport")
+		for id in ([]string{"shuffle", "repeat"}) {
+			b := find_box(bar, id)
+			on := s.settings.shuffle if id == "shuffle" else mode != .Off
+			dot := b.first
+			testing.expect_value(t, dot != nil, on)
+			if dot != nil {
+				r := dot.rect
+				testing.expect(t, dot.background == app.ACCENT && r.w == r.h && r.w > 0)
+				testing.expect(t, abs(r.x + r.w / 2 - b.rect.x - b.rect.w / 2) <= 0.5)
+				testing.expect(t, r.y > b.rect.y + b.rect.h / 2 && r.y + r.h <= b.rect.y + b.rect.h)
+			}
+		}
+	}
+}
