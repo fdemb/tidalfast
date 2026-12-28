@@ -430,7 +430,7 @@ pill :: proc(id, icon, label: string, light, enabled: bool, name := "") -> ui.Si
 	ui.accessible(b, .Button, name if name != "" else label)
 	fg := WINDOW_BG if light else TEXT
 	ui.spacer(ui.px(18))
-	ui.text_style(.Icon_Fill if light else .Icon, 16, fg)
+	ui.text_style(.Icon, 16, fg)
 	ui.set_next_text_align(.Center)
 	ui.label(icon, ui.px(18), ui.fill())
 	ui.spacer(ui.px(8))
@@ -490,7 +490,7 @@ draw_artist_actions :: proc(s: ^State, p: ^List_Place, page: ^Artist_Page) {
 		ui.spacer(ui.px(10))
 		ui.radius(20)
 		if !s.data.fake {
-			_, sig := icon_button("artist_share", text.ICON_SHARE_NETWORK, .Icon, "Share", TEXT, 1, 40, {.Focusable})
+			_, sig := icon_button("artist_share", text.ICON_SHARE, "Share", TEXT, 1, 40, {.Focusable})
 			if sig.clicked {
 				ui.copy_to_clipboard(artist_link(page.id))
 				set_status(s, .Copied_Page, -1)
@@ -498,7 +498,7 @@ draw_artist_actions :: proc(s: ^State, p: ^List_Place, page: ^Artist_Page) {
 			ui.tooltip(sig, "Copy artist link")
 			ui.spacer(ui.px(4))
 		}
-		more, more_sig := icon_button("artist_more", text.ICON_DOTS_THREE, .Icon, "More", TEXT, 1, 40, {.Focusable})
+		more, more_sig := icon_button("artist_more", text.ICON_DOTS_THREE, "More", TEXT, 1, 40, {.Focusable})
 		if more_sig.clicked {
 			ui.open_menu("artist_menu", {more.rect.x, more.rect.y + more.rect.h})
 		}
@@ -511,7 +511,7 @@ draw_artist_menu :: proc(s: ^State, p: ^List_Place, page: ^Artist_Page) {
 	if ui.menu("artist_menu", MENU_W) {
 		ui.text_style(.Regular, 13, TEXT)
 		playable := row_playable(s, 0)
-		if ui.menu_item("Play", text.ICON_PLAY_BOLD, playable).clicked {
+		if ui.menu_item("Play", text.ICON_PLAY_OUTLINE, playable).clicked {
 			pending_set(s, Play_Row{order = .In_Order})
 		}
 		if ui.menu_item("Shuffle", text.ICON_SHUFFLE, playable).clicked {

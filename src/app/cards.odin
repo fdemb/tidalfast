@@ -66,7 +66,7 @@ page_button :: proc(id, icon, name: string, enabled: bool) -> ui.Signal {
 	ui.radius(14)
 	ui.background(SURFACE)
 	ui.hover_color(SURFACE_ACTIVE)
-	_, sig := icon_button(id, icon, .Icon, name, TEXT if enabled else DIM, 1, 28, {.Focusable, .Draw_Background} if enabled else {.Draw_Background, .Disabled}, size = 14)
+	_, sig := icon_button(id, icon, name, TEXT if enabled else DIM, 1, 28, {.Focusable, .Draw_Background} if enabled else {.Draw_Background, .Disabled}, size = 14)
 	return sig
 }
 

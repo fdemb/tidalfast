@@ -287,7 +287,7 @@ draw_list_actions :: proc(s: ^State, kind: List_Kind, h: List_Header) {
 	}
 	ui.spacer(ui.px(8))
 	ui.radius(20)
-	more, more_sig := icon_button("list_more", text.ICON_DOTS_THREE, .Icon, cat("More options for ", title), TEXT, 1, 40, {.Focusable})
+	more, more_sig := icon_button("list_more", text.ICON_DOTS_THREE, cat("More options for ", title), TEXT, 1, 40, {.Focusable})
 	if more_sig.clicked {
 		ui.open_menu("list_menu", {more.rect.x, more.rect.y + more.rect.h})
 	}
@@ -324,7 +324,7 @@ list_play_button :: proc(s: ^State, id: string, side: f32) {
 		flags += {.Disabled}
 	}
 	icon := text.ICON_PAUSE if playing else text.ICON_PLAY
-	ui.set_next_font(.Icon_Fill)
+	ui.set_next_font(.Icon)
 	ui.set_next_font_size(math.round(side * 0.4))
 	ui.set_next_text_color(WINDOW_BG)
 	ui.set_next_text_align(.Center)
@@ -351,7 +351,7 @@ draw_list_menu :: proc(s: ^State, kind: List_Kind) {
 	if ui.menu("list_menu", MENU_W) {
 		ui.text_style(.Regular, 13, TEXT)
 		playable := row_playable(s, 0)
-		if ui.menu_item("Play", text.ICON_PLAY_BOLD, playable).clicked {
+		if ui.menu_item("Play", text.ICON_PLAY_OUTLINE, playable).clicked {
 			pending_set(s, Play_Row{order = .In_Order})
 		}
 		if ui.menu_item("Shuffle", text.ICON_SHUFFLE, playable).clicked {

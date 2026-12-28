@@ -48,7 +48,6 @@ Palette_Action :: union {
 
 Palette_Entry :: struct {
 	icon:   string,
-	font:   text.Font, // .Icon or .Icon_Fill, which has the icon
 	name:   string,
 	words:  string, // other words that find it, not shown
 	note:   string, // dim at the end: its shortcut, or what kind of thing it is
@@ -138,7 +137,7 @@ palette_row :: proc(s: ^State, e: Palette_Entry, i: int) -> ui.Signal {
 	ui.accessible(b, .Menu_Item, e.name, e.note, selected = selected)
 	ui.spacer(ui.px(ui.MENU_ITEM_PAD))
 	{
-		ui.text_style(e.font, 16, TEXT if selected else SECONDARY)
+		ui.text_style(.Icon, 16, TEXT if selected else SECONDARY)
 		ui.set_next_text_align(.Center)
 		ui.label(e.icon, ui.px(18), ui.fill())
 	}
@@ -190,7 +189,6 @@ palette_entries :: proc(s: ^State, query: string) -> []Palette_Entry {
 	}
 	out[count] = {
 		icon   = text.ICON_MAGNIFYING_GLASS,
-		font   = .Icon,
 		name   = fmt.tprintf("Search TIDAL for “%s”", query),
 		action = Place(Search_Place{query = small(query)}),
 	}
@@ -268,51 +266,51 @@ palette_fold :: proc(s: string) -> string {
 
 @(private = "file")
 add_pages :: proc(all: ^[dynamic]Palette_Entry) {
-	append(all, Palette_Entry{text.ICON_HOUSE, .Icon, "Home", "start page", "", Place(Home_Place{})})
-	append(all, Palette_Entry{text.ICON_MAGNIFYING_GLASS, .Icon, "Search", "find", SEARCH_HINT, Place(Search_Place{})})
-	append(all, Palette_Entry{text.ICON_HEART, .Icon, "Liked Songs", "favourites favorites collection library", "", Place(Playlist_Place{})})
-	append(all, Palette_Entry{text.ICON_GEAR, .Icon, "Settings", "preferences options appearance scrollbars blur cover title bar account", "", Place(Settings_Place{})})
+	append(all, Palette_Entry{text.ICON_HOUSE, "Home", "start page", "", Place(Home_Place{})})
+	append(all, Palette_Entry{text.ICON_MAGNIFYING_GLASS, "Search", "find", SEARCH_HINT, Place(Search_Place{})})
+	append(all, Palette_Entry{text.ICON_HEART, "Liked Songs", "favourites favorites collection library", "", Place(Playlist_Place{})})
+	append(all, Palette_Entry{text.ICON_SETTINGS, "Settings", "preferences options appearance scrollbars blur cover title bar account", "", Place(Settings_Place{})})
 }
 
 // add_commands adds the player's actions, named for what they'd do now.
 @(private = "file")
 add_commands :: proc(s: ^State, all: ^[dynamic]Palette_Entry) {
-	add :: proc(all: ^[dynamic]Palette_Entry, icon: string, font: text.Font, name, words, note: string, c: Palette_Command) {
-		append(all, Palette_Entry{icon, font, name, words, note, c})
+	add :: proc(all: ^[dynamic]Palette_Entry, icon, name, words, note: string, c: Palette_Command) {
+		append(all, Palette_Entry{icon, name, words, note, c})
 	}
 	if playback_item(s) != nil {
 		if playback_playing(s) {
-			add(all, text.ICON_PAUSE, .Icon_Fill, "Pause", "stop music", PLAY_HINT, .Toggle_Play)
+			add(all, text.ICON_PAUSE, "Pause", "stop music", PLAY_HINT, .Toggle_Play)
 		} else {
-			add(all, text.ICON_PLAY, .Icon_Fill, "Play", "resume start music", PLAY_HINT, .Toggle_Play)
+			add(all, text.ICON_PLAY, "Play", "resume start music", PLAY_HINT, .Toggle_Play)
 		}
-		add(all, text.ICON_SKIP_FORWARD, .Icon_Fill, "Next song", "skip forward track", NEXT_HINT, .Next)
-		add(all, text.ICON_SKIP_BACK, .Icon_Fill, "Previous song", "back last track", PREVIOUS_HINT, .Previous)
+		add(all, text.ICON_SKIP_FORWARD, "Next song", "skip forward track", NEXT_HINT, .Next)
+		add(all, text.ICON_SKIP_BACK, "Previous song", "back last track", PREVIOUS_HINT, .Previous)
 		track := playing_track(s)
 		if s.data.fake || track > 0 {
 			liked := liked_has(&s.data, track)
-			add(all, text.ICON_HEART_FILL if liked else text.ICON_HEART, .Icon_Fill if liked else .Icon, "Remove the playing song from Liked Songs" if liked else "Save the playing song to Liked Songs", "like unlike heart favourite favorite", "", .Like)
+			add(all, text.ICON_HEART_FILL if liked else text.ICON_HEART, "Remove the playing song from Liked Songs" if liked else "Save the playing song to Liked Songs", "like unlike heart favourite favorite", "", .Like)
 		}
-		add(all, text.ICON_PLAYLIST, .Icon, "Show the playing song in its list", "reveal current where", "", .Reveal)
+		add(all, text.ICON_PLAYLIST, "Show the playing song in its list", "reveal current where", "", .Reveal)
 	}
-	add(all, text.ICON_SHUFFLE, .Icon, "Turn shuffle off" if s.settings.shuffle else "Turn shuffle on", "random mix", "", .Shuffle)
+	add(all, text.ICON_SHUFFLE, "Turn shuffle off" if s.settings.shuffle else "Turn shuffle on", "random mix", "", .Shuffle)
 	switch s.settings.repeat {
 	case .Off:
-		add(all, text.ICON_REPEAT, .Icon, "Repeat all", "loop", "", .Repeat)
+		add(all, text.ICON_REPEAT, "Repeat all", "loop", "", .Repeat)
 	case .All:
-		add(all, text.ICON_REPEAT_ONCE, .Icon, "Repeat one", "loop", "", .Repeat)
+		add(all, text.ICON_REPEAT_ONCE, "Repeat one", "loop", "", .Repeat)
 	case .One:
-		add(all, text.ICON_REPEAT, .Icon, "Turn repeat off", "loop", "", .Repeat)
+		add(all, text.ICON_REPEAT, "Turn repeat off", "loop", "", .Repeat)
 	}
 	if !output_on(s) {
 		if s.settings.volume == 0 {
-			add(all, text.ICON_SPEAKER_HIGH, .Icon, "Unmute", "volume sound", "", .Mute)
+			add(all, text.ICON_SPEAKER_HIGH, "Unmute", "volume sound", "", .Mute)
 		} else {
-			add(all, text.ICON_SPEAKER_SLASH, .Icon, "Mute", "volume sound silence quiet", "", .Mute)
+			add(all, text.ICON_SPEAKER_SLASH, "Mute", "volume sound silence quiet", "", .Mute)
 		}
 	}
 	when audio.BIT_PERFECT {
-		add(all, text.ICON_SPEAKER_HIFI, .Icon, "Turn bit-perfect output off" if s.settings.bit_perfect else "Turn bit-perfect output on", "exclusive hi-res sample rate dac audio quality", "", .Bit_Perfect)
+		add(all, text.ICON_SPEAKER_HIFI, "Turn bit-perfect output off" if s.settings.bit_perfect else "Turn bit-perfect output on", "exclusive hi-res sample rate dac audio quality", "", .Bit_Perfect)
 	}
 }
 
@@ -334,7 +332,6 @@ add_recent :: proc(s: ^State, all: ^[dynamic]Palette_Entry, most: int) {
 @(private = "file")
 add_place :: proc(s: ^State, all: ^[dynamic]Palette_Entry, place: Place) -> bool {
 	e := Palette_Entry {
-		font   = .Icon,
 		action = place,
 	}
 	#partial switch p in place {

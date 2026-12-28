@@ -865,7 +865,7 @@ track_row :: proc(s: ^State, i: int, cols: Track_Columns) {
 	}
 	cell(track.duration, cols.duration, .Right)
 
-	more, more_sig := icon_button("more", text.ICON_DOTS_THREE, .Icon, cat("More options for ", track.title), TEXT, 1 if selected else 0, cols.more)
+	more, more_sig := icon_button("more", text.ICON_DOTS_THREE, cat("More options for ", track.title), TEXT, 1 if selected else 0, cols.more)
 	ui.show_on_hover(more, row)
 	if more_sig.clicked {
 		lib.selected = i
@@ -882,10 +882,10 @@ track_row :: proc(s: ^State, i: int, cols: Track_Columns) {
 // anchored to it, such as a menu. flags adds to the button's, such as
 // Focusable for one outside a row. Its corners, background and hover colour
 // come from the style stacks.
-icon_button :: proc(id, icon: string, font: text.Font, name: string, color: render.Color, hot: f32, side: f32, flags: ui.Box_Flags = {}, size: f32 = 16) -> (^ui.Box, ui.Signal) {
+icon_button :: proc(id, icon, name: string, color: render.Color, hot: f32, side: f32, flags: ui.Box_Flags = {}, size: f32 = 16) -> (^ui.Box, ui.Signal) {
 	ui.column("", {.Center_Children}, ui.px(side), ui.fill())
 	ui.set_next_text_align(.Center)
-	ui.set_next_font(font)
+	ui.set_next_font(.Icon)
 	ui.set_next_font_size(size)
 	ui.set_next_text_color(color)
 	b := ui.box_make(id, {.Clickable, .Draw_Text, .Draw_Hot_Effects} + flags, ui.px(side), ui.px(side))
@@ -903,7 +903,6 @@ heart_button :: proc(id: string, liked: bool, name: string, color: render.Color,
 	_, sig := icon_button(
 		id,
 		text.ICON_HEART_FILL if liked else text.ICON_HEART,
-		.Icon_Fill if liked else .Icon,
 		name,
 		ACCENT if liked else color,
 		1 if liked else hot,
@@ -1069,7 +1068,7 @@ draw_track_menu :: proc(s: ^State) {
 	row := view_row(s, i)
 	if ui.menu("track_menu", MENU_W) {
 		ui.text_style(.Regular, 13, TEXT)
-		if ui.menu_item("Play", text.ICON_PLAY_BOLD, row_playable(s, i)).clicked {
+		if ui.menu_item("Play", text.ICON_PLAY_OUTLINE, row_playable(s, i)).clicked {
 			pending_set(s, Play_Row{index = i})
 		}
 		if row == nil {
@@ -1385,7 +1384,7 @@ PLAY_SIZE :: 44
 
 // play_button is a disc of glass over the player bar, with the icon in white.
 play_button :: proc(playing: bool) -> ui.Signal {
-	ui.text_style(.Icon_Fill, 20, TEXT)
+	ui.text_style(.Icon, 20, TEXT)
 	id := text.ICON_PAUSE + "###play" if playing else text.ICON_PLAY + "###play"
 	ui.set_next_background(PLAY_GLASS)
 	ui.set_next_radius(PLAY_SIZE / 2)
@@ -1396,7 +1395,7 @@ play_button :: proc(playing: bool) -> ui.Signal {
 
 skip_button :: proc(id: string, forward: bool) -> ui.Signal {
 	ui.column("", {.Center_Children}, ui.px(TRANSPORT_BUTTON), ui.fill()) // level with the taller play button
-	ui.text_style(.Icon_Fill, 18, SECONDARY)
+	ui.text_style(.Icon, 18, SECONDARY)
 	icon := text.ICON_SKIP_FORWARD if forward else text.ICON_SKIP_BACK
 	b := ui.box_make(id, {.Clickable, .Focusable, .Draw_Text, .Draw_Hot_Effects, .Draw_Active_Effects}, ui.px(TRANSPORT_BUTTON), ui.px(TRANSPORT_BUTTON))
 	b.label = icon
@@ -1549,7 +1548,7 @@ volume_tip :: proc(s: ^State, anchor: ^ui.Box, held := false) -> bool {
 volume_button :: proc(s: ^State, side: f32) {
 	ui.radius(side / 2)
 	name := "Unmute" if s.settings.volume == 0 else "Mute"
-	icon, sig := icon_button("mute", "", .Icon, name, SECONDARY, 1, side, {.Focusable, .Scroll_Adjust}, 17)
+	icon, sig := icon_button("mute", "", name, SECONDARY, 1, side, {.Focusable, .Scroll_Adjust}, 17)
 	if sig.clicked {
 		toggle_mute(s)
 	}

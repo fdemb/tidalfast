@@ -1,7 +1,7 @@
 package text
 
 // CoreText and CoreGraphics behind the text code: the system font and the
-// icon faces from memory, fallback fonts that CTFontCreateForString and a search of the
+// icon face from memory, fallback fonts that CTFontCreateForString and a search of the
 // installed fonts find, CoreText shaping for morx-only fonts, and glyph
 // bounds and bitmaps for the atlas.
 

@@ -95,7 +95,6 @@ STATIC_WEIGHTS := [Font]u32 {
 	.Semibold  = 600,
 	.Bold      = 700,
 	.Icon      = 700,
-	.Icon_Fill = 700,
 }
 
 // FALLBACK_WEIGHTS are the weights the fallback matches for each font.
@@ -106,19 +105,12 @@ FALLBACK_WEIGHTS := [Font]u32 {
 	.Semibold  = 600,
 	.Bold      = 700,
 	.Icon      = 700,
-	.Icon_Fill = 700,
 }
 
 // STATIC_FAMILIES are tried in order when there's no Segoe UI Variable.
 // Wine has Tahoma.
 @(private)
 STATIC_FAMILIES := [?]string{"Segoe UI", "Tahoma", "Arial"}
-
-@(private)
-ICON_NAMES := #partial [Font]string {
-	.Icon      = "Phosphor Bold",
-	.Icon_Fill = "Phosphor Fill",
-}
 
 @(private)
 raster_init :: proc(r: ^Raster) {
@@ -387,7 +379,8 @@ load_embedded :: proc(t: ^State, font: Font, data: []byte) -> bool {
 	if !load_face(face, ff, data, 0, false) {
 		return false
 	}
-	face.name = hash.fnv64a(transmute([]byte)ICON_NAMES[font])
+	name := "TIDALfast Icons"
+	face.name = hash.fnv64a(transmute([]byte)name)
 	return true
 }
 
