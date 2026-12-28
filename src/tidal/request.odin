@@ -397,12 +397,12 @@ http_error :: proc(resp: Http_Response) -> Error {
 // POSTs a form without TIDAL's default params, as the OAuth endpoints
 // expect. It goes through the same backoff as API requests: refused while
 // one runs, and a 429 or anti-abuse 403 starts one. It's cancelled if the
-// login is cleared after epoch.
+// login is cleared after epoch. finish is http_send's.
 @(private)
-post_form :: proc(s: ^Session, url: string, form: []Param, epoch: u64, allocator: mem.Allocator) -> (resp: Http_Response, obj: json.Object, err: Error) {
+post_form :: proc(s: ^Session, url: string, form: []Param, epoch: u64, allocator: mem.Allocator, finish := false) -> (resp: Http_Response, obj: json.Object, err: Error) {
 	check_backoff(s) or_return
 	headers := []string{fmt.tprintf("User-Agent: %s", s.user_agent)}
-	resp = http_send(s, .POST, url, headers, encode_params(form, context.temp_allocator), allocator, epoch) or_return
+	resp = http_send(s, .POST, url, headers, encode_params(form, context.temp_allocator), allocator, epoch, finish) or_return
 	start_backoff_if_needed(s, resp)
 	if v, jerr := json.parse(resp.body, .JSON, true, allocator); jerr == nil {
 		obj, _ = v.(json.Object)

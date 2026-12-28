@@ -113,6 +113,7 @@ Status :: struct {
 	total:       i64, // its length in samples, 0 if unknown
 	seek_id:     u32, // the last seek the audio reflects
 	state:       Play_State,
+	flowing:     bool, // the device's last buffer was full of audio, so sample moves on
 	want_next:   bool, // the current track is nearly loaded: send set_next
 	next_serial: u64, // the source set_next gave, 0 for none
 	error:       Error_Info,
@@ -301,6 +302,7 @@ Player :: struct {
 	scratch:         []f32,
 	ui_tick:         i64,
 	ui_mark:         u64,
+	ui_flowing:      bool,
 	seek_tick:       u64, // clock_ticks of the last seek command
 	seek_logged:     u32,
 	capture_file:    ^os.File, // nil without TIDALFAST_AUDIO_CAPTURE
@@ -332,6 +334,7 @@ Player :: struct {
 	pub_seek_tick:   u64, // clock_ticks of the first frame after the last seek mark
 	pub_seek_id:     u32,
 	underruns:       u64,
+	flowing:         bool, // the last buffer was full
 
 	// Written by the decode thread under status_mutex.
 	status_mutex:    sync.Mutex,
@@ -550,6 +553,7 @@ status :: proc(p: ^Player) -> Status {
 	}
 	s.sample = sample
 	s.underruns = sync.atomic_load(&p.underruns)
+	s.flowing = s.state == .Playing && sync.atomic_load(&p.flowing)
 	return s
 }
 
@@ -691,6 +695,10 @@ decode_main :: proc "c" (arg: rawptr) -> rawptr {
 			if p.draining && p.device_rate > 0 {
 				left := f64(ring_buffered(&p.pcm)) / f64(p.device_rate)
 				wait = min(wait, time.Duration(left * f64(time.Second)) + time.Millisecond)
+			}
+			// The first buffer is about to play, and the UI hears of it here.
+			if !sync.atomic_load(&p.flowing) && ring_buffered(&p.pcm) > 0 {
+				wait = min(wait, 20 * time.Millisecond)
 			}
 			wake_wait_for(&p.watch.wake, wait)
 		} else {
@@ -1252,8 +1260,10 @@ after_step :: proc(p: ^Player) {
 	n := sync.atomic_load(&p.pub_mark)
 	rate := max(cur.rate, 1)
 	tick := sync.atomic_load(&p.pub_sample) * 4 / i64(rate)
-	if changed || n != p.ui_mark || (p.device_running && tick != p.ui_tick) {
+	flowing := sync.atomic_load(&p.flowing)
+	if changed || n != p.ui_mark || flowing != p.ui_flowing || (p.device_running && tick != p.ui_tick) {
 		p.ui_mark = n
+		p.ui_flowing = flowing
 		p.ui_tick = tick
 		p.wake_ui()
 	}
@@ -1972,6 +1982,7 @@ device_close :: proc(p: ^Player, restore := false) {
 @(private = "file")
 bookkeep_stopped :: proc(p: ^Player) {
 	ring_skip_flush(&p.pcm)
+	sync.atomic_store(&p.flowing, false)
 	publish(p, sync.atomic_load(&p.pcm.read))
 }
 
@@ -2030,6 +2041,7 @@ after_render :: proc "contextless" (p: ^Player, out: [^]f32, frame_count, n: u64
 	before := p.marks.cur.seek_id
 	publish(p, sync.atomic_load(&p.pcm.read))
 	m := p.marks.cur
+	sync.atomic_store(&p.flowing, n == frame_count)
 	if n < frame_count && !m.end {
 		sync.atomic_add(&p.underruns, 1)
 	}

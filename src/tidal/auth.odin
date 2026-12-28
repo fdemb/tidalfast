@@ -77,7 +77,9 @@ refresh_tokens :: proc(s: ^Session, refresh_token: string, epoch: u64) -> (ok: b
 		{"client_id", client_id},
 		{"client_secret", client_secret},
 	}
-	resp, obj, perr := post_form(s, s.config.api_oauth2_token, form, epoch, context.temp_allocator)
+	// Once this is with TIDAL the old refresh token may stop working, so a
+	// shutdown waits a little for the new one.
+	resp, obj, perr := post_form(s, s.config.api_oauth2_token, form, epoch, context.temp_allocator, finish = true)
 	if e, failed := perr.?; failed {
 		if e.kind == .Network {
 			e.kind = .Refresh_Failed

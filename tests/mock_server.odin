@@ -80,6 +80,13 @@ Mock :: struct {
 	playback:   map[string]Mock_Answer,
 	playback_delay: time.Duration, // before it answers
 	playback_drops: int, // this many of its requests get no answer, as with a bad network
+	playback_faults: int, // atomic; this many of its requests get a 503, as in an outage
+	// With file_burst set, a file's answer stops after that many bytes while
+	// file_held is, and then goes on with file_chunk bytes every 100 ms, or
+	// all of them if that's 0. Nothing else is answered meanwhile.
+	file_burst: int,
+	file_held:  bool, // atomic
+	file_chunk: int,
 	// Paths answered with these instead of their route, such as a failure.
 	// A key with ?offset=n answers only that page, before its path's.
 	// A request with a filter is looked up as "path?filter=value".
@@ -271,6 +278,10 @@ mock_handle :: proc(m: ^Mock, client: net.TCP_Socket) {
 		}
 	}
 	status, body, out_etag := mock_route(m, req, target)
+	if strings.has_suffix(req.path, "/playbackinfopostpaywall") && sync.atomic_load(&m.playback_faults) > 0 {
+		sync.atomic_sub(&m.playback_faults, 1)
+		status, body = 503, `{"status":503,"userMessage":"SECRET"}`
+	}
 	// A 429 always asks for one second.
 	extra := "Retry-After: 1\r\n" if status == 429 else ""
 	switch status {
@@ -287,8 +298,23 @@ mock_handle :: proc(m: ^Mock, client: net.TCP_Socket) {
 		body,
 	)
 	data := transmute([]u8)resp
+	if m.file_burst > 0 && req.path in m.files {
+		n, _ := net.send_tcp(client, data[:min(m.file_burst, len(data))])
+		data = data[n:]
+		for sync.atomic_load(&m.file_held) && !sync.atomic_load(&m.stopping) {
+			time.sleep(5 * time.Millisecond)
+		}
+	}
 	for len(data) > 0 {
-		n, serr := net.send_tcp(client, data)
+		part := data
+		if m.file_burst > 0 && m.file_chunk > 0 && req.path in m.files {
+			if sync.atomic_load(&m.stopping) {
+				return
+			}
+			time.sleep(100 * time.Millisecond)
+			part = data[:min(m.file_chunk, len(data))]
+		}
+		n, serr := net.send_tcp(client, part)
 		if serr != nil {
 			return
 		}

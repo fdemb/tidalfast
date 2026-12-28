@@ -395,6 +395,54 @@ abort_cancels_requests :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, nil)
 }
 
+// session_abort, which the app and the server call to stop, lets a token
+// refresh TIDAL already has finish, but only for a few seconds. One for a
+// login that was cleared ends at once.
+@(test)
+abort_waits_for_a_refresh_under_way :: proc(t: ^testing.T) {
+	Case :: struct {
+		delay:        time.Duration,
+		clear, saved: bool,
+		most:         time.Duration,
+	}
+	for c in ([]Case{{1500 * time.Millisecond, false, true, 3 * time.Second}, {4600 * time.Millisecond, false, false, 4500 * time.Millisecond}, {2500 * time.Millisecond, true, false, 2 * time.Second}}) {
+		m: Mock
+		mock_start(&m)
+		defer mock_stop(&m)
+		m.token_delay = c.delay
+		s := tidal.session_create()
+		defer tidal.session_destroy(s)
+		s.config.api_v1_location = m.base_url
+		s.config.api_oauth2_token = fmt.tprintf("%stoken", m.base_url)
+		saves := 0
+		s.on_auth_change_data = &saves
+		s.on_auth_change = proc(s: ^tidal.Session, data: rawptr) {
+			(^int)(data)^ += 1
+		}
+		tidal.session_restore(s, {token_type = "Bearer", access_token = "old", refresh_token = "refresh-0", expiry_time = time.time_add(time.now(), -time.Hour), user_id = 123, user_kind = .Logged_In_User})
+		worker := thread.create_and_start_with_poly_data(s, proc(s: ^tidal.Session) {
+			context.logger = {}
+			_, err := tidal.request(s, {method = .GET, path = "echo"}, context.temp_allocator)
+			assert(tidal.is_error(err, .Cancelled))
+		})
+		start := time.tick_now()
+		for mock_count(&m, "POST /token") == 0 && time.tick_since(start) < 3 * time.Second {
+			time.sleep(5 * time.Millisecond)
+		}
+		start = time.tick_now()
+		if c.clear {
+			tidal.session_clear_auth(s)
+		}
+		tidal.session_abort(s, true)
+		thread.join(worker)
+		thread.destroy(worker)
+		took := time.tick_since(start)
+		testing.expectf(t, took < c.most, "%v: it took %v", c, took)
+		testing.expect_value(t, saves, 1 if c.saved else 0)
+		testing.expect_value(t, tidal.session_auth(s, context.temp_allocator).refresh_token, "" if c.clear else "refresh-1" if c.saved else "refresh-0")
+	}
+}
+
 // An idle worker gives back the whole pages of its temp block past what it
 // keeps, and nothing when the block is smaller than that.
 @(test)

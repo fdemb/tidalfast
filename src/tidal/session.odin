@@ -55,8 +55,7 @@ Session :: struct {
 	curl_mutex:           sync.Mutex,
 	curl_pool:            [dynamic]^curl.CURL,
 
-	// Set atomically (session_abort) to make requests in flight and
-	// login_device_wait fail with .Cancelled.
+	// Set atomically, see session_abort.
 	abort:                bool,
 
 	// Goes up by one each time session_clear_auth forgets the login.
@@ -211,7 +210,9 @@ session_login_attempt :: proc(s: ^Session) -> u64 {
 }
 
 // session_abort makes requests in flight, and any made while it's on, fail
-// with .Cancelled. Safe from any thread.
+// with .Cancelled. A token refresh TIDAL already has gets up to 3 s to
+// finish, and its tokens are stored and reported to on_auth_change. Safe
+// from any thread.
 session_abort :: proc(s: ^Session, on: bool) {
 	sync.atomic_store(&s.abort, on)
 }

@@ -37,7 +37,9 @@ curl_once: sync.Once
 // POST/PUT/DELETE. Response body and etag are allocated with allocator.
 // Only transport failures are errors; any HTTP status is returned as-is.
 // With an epoch, the request fails with .Cancelled once the session's
-// auth_epoch is different, before it's sent or while it's in flight.
+// auth_epoch is different, before it's sent or while it's in flight. With
+// finish, session_abort lets a request that has gone out go on for up to
+// FINISH_WAIT, for one whose answer mustn't be lost.
 // Each exchange is logged at debug level, see url_for_log.
 @(private)
 http_send :: proc(
@@ -48,6 +50,7 @@ http_send :: proc(
 	body: string,
 	allocator: mem.Allocator,
 	epoch: Maybe(u64) = nil,
+	finish := false,
 ) -> (
 	resp: Http_Response,
 	err: Error,
@@ -56,6 +59,7 @@ http_send :: proc(
 	watch := Abort_Watch {
 		abort = &s.abort,
 		epoch = &s.auth_epoch,
+		finish = finish,
 	}
 	watch.start, watch.watch_epoch = epoch.?
 	if aborted(&watch) {
@@ -173,18 +177,39 @@ Abort_Watch :: struct {
 	epoch:       ^u64,
 	start:       u64,
 	watch_epoch: bool,
+	finish:      bool,
+	sent:        bool, // some of the body went out
+	aborted_at:  time.Tick, // when a finish request first saw abort
 }
+
+// FINISH_WAIT is how long session_abort waits for a finish request's answer.
+@(private = "file")
+FINISH_WAIT :: 3 * time.Second
 
 @(private = "file")
 aborted :: proc "contextless" (w: ^Abort_Watch) -> bool {
-	return sync.atomic_load(w.abort) || (w.watch_epoch && sync.atomic_load(w.epoch) != w.start)
+	if w.watch_epoch && sync.atomic_load(w.epoch) != w.start {
+		return true
+	}
+	if !sync.atomic_load(w.abort) {
+		return false
+	}
+	if !w.finish || !w.sent {
+		return true
+	}
+	if w.aborted_at == {} {
+		w.aborted_at = time.tick_now()
+	}
+	return time.tick_since(w.aborted_at) >= FINISH_WAIT
 }
 
 // Called by curl about once a second and whenever data moves. A non-zero
 // return aborts the transfer.
 @(private = "file")
 abort_callback :: proc "c" (watch: rawptr, dltotal, dlnow, ultotal, ulnow: curl.off_t) -> c.int {
-	return 1 if aborted((^Abort_Watch)(watch)) else 0
+	w := (^Abort_Watch)(watch)
+	w.sent ||= ulnow > 0
+	return 1 if aborted(w) else 0
 }
 
 @(private = "file")

@@ -5,6 +5,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:net"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -305,12 +306,8 @@ server_resolves_streams_with_its_login :: proc(t: ^testing.T) {
 	testing.expect(t, played, "the second track plays")
 	testing.expect_value(t, index_of(st), 1)
 	testing.expect(t, strings.has_prefix(field(st, "message"), "Couldn't play Track 1"), field(st, "message"))
-	// TIDAL said 5 s. Once the player has read the file, a status says its
-	// real length.
-	st, _ = status_until(&c, proc(st: json.Object) -> bool {
-		d, _ := st["duration"].(json.Float)
-		return d != 5
-	})
+	// TIDAL said 5 s. The player has read the file by the time it plays, so
+	// the status says its real length.
 	d, _ := st["duration"].(json.Float)
 	testing.expectf(t, d > 5.2 && d < 5.25, "the duration is the file's, not %v", d)
 }
@@ -376,6 +373,27 @@ server_reads_commands :: proc(t: ^testing.T) {
 			`{"cmd":"play","items":[{"id":5,"seconds":-1}]}`,
 			`{"cmd":"play","items":[{"id":5,"track_num":1e12}]}`,
 			`{"cmd":"play","items":[{"id":5,"title":7}]}`,
+			`{"cmd":"pause","id":"SECRET"}`,
+			`{"cmd":"pause","id":-1}`,
+			`{"cmd":"pause","id":null}`,
+			`{"cmd":"queue","from":-1}`,
+			`{"cmd":"queue","count":0}`,
+			`{"cmd":"queue","count":501}`,
+			`{"cmd":"play_index","index":1}`,
+			`{"cmd":"play_index","generation":1}`,
+			`{"cmd":"play_index","generation":1.5,"index":1}`,
+			`{"cmd":"insert","items":[{"id":5}]}`,
+			`{"cmd":"insert","generation":1}`,
+			`{"cmd":"insert","generation":1,"items":[]}`,
+			`{"cmd":"insert","generation":1,"at":-1,"items":[{"id":5}]}`,
+			`{"cmd":"insert","generation":1,"at":1,"next":true,"items":[{"id":5}]}`,
+			`{"cmd":"insert","generation":1,"next":"SECRET","items":[{"id":5}]}`,
+			`{"cmd":"insert","generation":1,"items":[{"id":5},{"id":"SECRET"}]}`,
+			`{"cmd":"remove","indexes":[1]}`,
+			`{"cmd":"remove","generation":1}`,
+			`{"cmd":"remove","generation":1,"indexes":[]}`,
+			`{"cmd":"remove","generation":1,"indexes":[0,"SECRET"]}`,
+			`{"cmd":"remove","generation":1,"indexes":[0.5]}`,
 		}) {
 		bad, why := server.parse_command(line)
 		testing.expectf(t, why != "", "%q is refused", line)
@@ -386,6 +404,10 @@ server_reads_commands :: proc(t: ^testing.T) {
 	gap, gap_problem := server.parse_command(`{"cmd":"play","items":[{"id":0},{"id":5}],"index":1}`)
 	testing.expect_value(t, gap_problem, "")
 	server.arena_free(gap.arena)
+	// The id comes back even with a problem, for the error.
+	named, named_problem := server.parse_command(`{"cmd":"seek","id":12}`)
+	testing.expect(t, named_problem != "")
+	testing.expect_value(t, named.id, 12)
 	r, _ := server.parse_command(`{"cmd":"repeat","mode":"one"}`)
 	testing.expect_value(t, r.repeat, .One)
 
@@ -451,13 +473,23 @@ server_outlives_clients_that_hang_up :: proc(t: ^testing.T) {
 		}
 		hang_up(&c)
 	}
-	c, dialed := dial(&r)
-	testing.expect(t, dialed)
-	if !dialed {
-		return
+	// It may still count some of those, and refuse a few more connections.
+	c: Conn
+	hello: json.Object
+	start := time.tick_now()
+	for field(hello, "type") != "hello" && time.tick_since(start) < 3 * time.Second {
+		if c.buf != nil {
+			hang_up(&c)
+		}
+		dialed: bool
+		c, dialed = dial(&r)
+		testing.expect(t, dialed)
+		if !dialed {
+			return
+		}
+		hello, _ = next_line(&c)
 	}
 	defer hang_up(&c)
-	hello, _ := next_line(&c)
 	testing.expect_value(t, field(hello, "type"), "hello")
 	say(&c, play_line(1, 0))
 	_, ok = status_until(&c, proc(st: json.Object) -> bool {return is_true(st, "advancing")})
@@ -816,4 +848,528 @@ engine_reset_keeps_fake :: proc(t: ^testing.T) {
 	playback.reset(&e)
 	testing.expect(t, e.fake)
 	testing.expect_value(t, e.index, -1)
+}
+
+@(private = "file")
+number_of :: proc(obj: json.Object, key: string) -> i64 {
+	n, _ := obj[key].(json.Integer)
+	return n
+}
+
+// answer_to is the next line with id, which has to come before 200 others.
+@(private = "file")
+answer_to :: proc(c: ^Conn, id: i64) -> json.Object {
+	for _ in 0 ..< 200 {
+		obj := next_line(c) or_break
+		if n, has := obj["id"].(json.Integer); has && n == id {
+			return obj
+		}
+	}
+	return nil
+}
+
+// fetch_queue reads the whole queue page by page: the ids in play order and
+// each one's index.
+@(private = "file")
+fetch_queue :: proc(t: ^testing.T, c: ^Conn, count := 500) -> (ids, indexes: []i64, generation: i64) {
+	id_list, index_list := make([dynamic]i64, context.temp_allocator), make([dynamic]i64, context.temp_allocator)
+	for {
+		say(c, fmt.tprintf(`{{"cmd":"queue","id":900,"from":%d,"count":%d}}`, len(id_list), count))
+		page := answer_to(c, 900)
+		testing.expect_value(t, field(page, "type"), "queue")
+		testing.expect_value(t, number_of(page, "from"), i64(len(id_list)))
+		testing.expect(t, generation == 0 || generation == number_of(page, "generation"))
+		generation = number_of(page, "generation")
+		items, _ := page["items"].(json.Array)
+		for v in items {
+			it, _ := v.(json.Object)
+			append(&id_list, number_of(it, "id"))
+			append(&index_list, number_of(it, "index"))
+		}
+		if len(items) == 0 || i64(len(id_list)) >= number_of(page, "count") {
+			return id_list[:], index_list[:], generation
+		}
+	}
+}
+
+// A client gets the whole queue in pages, in play order with each item's
+// place in the list, and only what's next from the status's place on.
+@(test)
+server_sends_its_queue :: proc(t: ^testing.T) {
+	r, ok := server_start({name = "Test", fake = true, volume = 1})
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	defer server_end(&r)
+	c, dialed := dial(&r)
+	testing.expect(t, dialed)
+	if !dialed {
+		return
+	}
+	defer hang_up(&c)
+	ids, _, _ := fetch_queue(t, &c)
+	testing.expect_value(t, len(ids), 0)
+
+	say(&c, play_line(1234, 700))
+	say(&c, `{"cmd":"shuffle","on":true}`)
+	st, _ := status_until(&c, proc(st: json.Object) -> bool {return is_true(st, "shuffle") && index_of(st) == 700})
+	testing.expect_value(t, number_of(st, "place"), 0)
+	generation: i64
+	indexes: []i64
+	ids, indexes, generation = fetch_queue(t, &c)
+	testing.expect_value(t, len(ids), 1234)
+	testing.expect_value(t, generation, number_of(st, "generation"))
+	testing.expect_value(t, ids[0], 1700)
+	seen: [1234]bool
+	in_order := 0
+	for i, place in indexes {
+		testing.expect_value(t, ids[place], 1000 + i)
+		testing.expect(t, !seen[i])
+		seen[i] = true
+		in_order += 1 if i == i64(place) else 0
+	}
+	testing.expect(t, in_order < 100, "the order is shuffled")
+
+	// next plays what the order says, and leaves the generation.
+	say(&c, `{"cmd":"next"}`)
+	st, _ = status_until(&c, proc(st: json.Object) -> bool {return number_of(st, "place") == 1})
+	testing.expect_value(t, index_of(st), indexes[1])
+	testing.expect_value(t, number_of(st, "generation"), generation)
+	// Items come with all the fields play had, enough to take the queue back.
+	say(&c, `{"cmd":"queue","from":1,"count":1,"id":5}`)
+	page := answer_to(&c, 5)
+	items, _ := page["items"].(json.Array)
+	testing.expect_value(t, len(items), 1)
+	it, _ := items[0].(json.Object)
+	testing.expect_value(t, number_of(it, "seconds"), 5)
+	testing.expect_value(t, field(it, "artist"), `A "quoted" one`)
+
+	// Turned off, it's list order again, which is another generation.
+	say(&c, `{"cmd":"shuffle","on":false}`)
+	st, _ = status_until(&c, proc(st: json.Object) -> bool {return !is_true(st, "shuffle")})
+	testing.expect(t, number_of(st, "generation") > generation)
+	testing.expect_value(t, number_of(st, "place"), index_of(st))
+}
+
+// Pages with long titles end early, and every one has at least an item.
+@(test)
+server_bounds_queue_pages :: proc(t: ^testing.T) {
+	r, ok := server_start({name = "Test", fake = true, volume = 1})
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	defer server_end(&r)
+	c, dialed := dial(&r)
+	testing.expect(t, dialed)
+	if !dialed {
+		return
+	}
+	defer hang_up(&c)
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, `{"cmd":"play","items":[{"id":1000}`)
+	for i in 1 ..< 9 {
+		fmt.sbprintf(&b, `,{{"id":%d,"title":"%s"}}`, 1000 + i, strings.repeat("x", 300 << 10 if i == 4 else 50 << 10, context.temp_allocator))
+	}
+	strings.write_string(&b, "]}")
+	say(&c, strings.to_string(b))
+	status_until(&c, proc(st: json.Object) -> bool {return number_of(st, "count") == 9})
+	ids, _, _ := fetch_queue(t, &c)
+	testing.expect_value(t, len(ids), 9)
+	for id, i in ids {
+		testing.expect_value(t, id, i64(1000 + i))
+	}
+	say(&c, `{"cmd":"queue","id":1}`)
+	items, _ := answer_to(&c, 1)["items"].(json.Array)
+	testing.expect(t, len(items) > 0 && len(items) < 6, "a page stays small")
+}
+
+// Commands on the queue a client has seen: played by index, inserted into
+// and removed from, each answered with its id and refused when the queue has
+// changed since.
+@(test)
+server_edits_its_queue :: proc(t: ^testing.T) {
+	r, ok := server_start({name = "Test", fake = true, volume = 1})
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	defer server_end(&r)
+	c, dialed := dial(&r)
+	testing.expect(t, dialed)
+	if !dialed {
+		return
+	}
+	defer hang_up(&c)
+	st, _ := status_until(&c, proc(st: json.Object) -> bool {return true})
+	empty := number_of(st, "generation")
+	say(&c, fmt.tprintf(`{{"cmd":"insert","id":1,"generation":%d,"items":[{{"id":5}}]}}`, empty))
+	testing.expect_value(t, field(answer_to(&c, 1), "type"), "error")
+
+	say(&c, play_line(4, 1))
+	st, _ = status_until(&c, proc(st: json.Object) -> bool {return is_true(st, "advancing")})
+	first := number_of(st, "generation")
+	testing.expect(t, first > empty)
+
+	say(&c, fmt.tprintf(`{{"cmd":"play_index","id":2,"generation":%d,"index":2}}`, first))
+	ack := answer_to(&c, 2)
+	testing.expect_value(t, field(ack, "type"), "ok")
+	testing.expect_value(t, number_of(ack, "generation"), first)
+	st, _ = status_until(&c, proc(st: json.Object) -> bool {return index_of(st) == 2 && is_true(st, "advancing")})
+	testing.expect_value(t, track_title(st), "Track 3")
+
+	// 1000 1001 [1002] 1003, with one put before and one to play next.
+	say(&c, fmt.tprintf(`{{"cmd":"insert","id":3,"generation":%d,"at":0,"items":[{{"id":50}}]}}`, first))
+	second := number_of(answer_to(&c, 3), "generation")
+	testing.expect(t, second > first)
+	say(&c, fmt.tprintf(`{{"cmd":"insert","id":4,"generation":%d,"next":true,"items":[{{"id":60}}]}}`, second))
+	third := number_of(answer_to(&c, 4), "generation")
+	st, _ = status_until(&c, proc(st: json.Object) -> bool {return number_of(st, "count") == 6})
+	testing.expect_value(t, index_of(st), 3)
+	testing.expect_value(t, track_title(st), "Track 3")
+	testing.expect(t, is_true(st, "advancing"), "the track plays on")
+	ids, _, generation := fetch_queue(t, &c)
+	testing.expect(t, slice.equal(ids, []i64{50, 1000, 1001, 1002, 60, 1003}))
+	testing.expect_value(t, generation, third)
+
+	// Everything made for an older queue is refused.
+	for line, i in ([]string{`"play_index","index":0`, `"insert","items":[{"id":5}]`, `"remove","indexes":[0]`}) {
+		say(&c, fmt.tprintf(`{{"cmd":%s,"id":%d,"generation":%d}}`, line, 10 + i, first))
+		refused := answer_to(&c, i64(10 + i))
+		testing.expect_value(t, field(refused, "type"), "error")
+		testing.expect(t, is_true(refused, "stale"))
+	}
+	// So is an index past the end, which isn't stale.
+	for line, i in ([]string{`"play_index","index":6`, `"insert","at":7,"items":[{"id":5}]`, `"remove","indexes":[0,6]`}) {
+		say(&c, fmt.tprintf(`{{"cmd":%s,"id":%d,"generation":%d}}`, line, 20 + i, third))
+		refused := answer_to(&c, i64(20 + i))
+		testing.expect_value(t, field(refused, "type"), "error")
+		testing.expect(t, !is_true(refused, "stale"))
+	}
+	ids, _, generation = fetch_queue(t, &c)
+	testing.expect_value(t, len(ids), 6)
+	testing.expect_value(t, generation, third)
+
+	// The current track goes, with one before it and one listed twice.
+	say(&c, fmt.tprintf(`{{"cmd":"remove","id":30,"generation":%d,"indexes":[0,3,0]}}`, third))
+	fourth := number_of(answer_to(&c, 30), "generation")
+	st, _ = status_until(&c, proc(st: json.Object) -> bool {return number_of(st, "count") == 4 && is_true(st, "advancing")})
+	testing.expect_value(t, index_of(st), 2)
+	track, _ := st["track"].(json.Object)
+	testing.expect_value(t, number_of(track, "id"), 60)
+
+	// The rest goes too, which stops the queue.
+	say(&c, fmt.tprintf(`{{"cmd":"remove","id":31,"generation":%d,"indexes":[0,1,2,3]}}`, fourth))
+	testing.expect_value(t, field(answer_to(&c, 31), "type"), "ok")
+	st, ok = status_until(&c, proc(st: json.Object) -> bool {return field(st, "state") == "stopped"})
+	testing.expect(t, ok)
+	testing.expect_value(t, number_of(st, "count"), 0)
+	testing.expect(t, number_of(st, "generation") > fourth)
+
+	// An error carries its command's id, and a ping's pong too.
+	say(&c, `{"cmd":"volume","id":40}`)
+	testing.expect_value(t, field(answer_to(&c, 40), "type"), "error")
+	say(&c, `{"cmd":"ping","id":41}`)
+	testing.expect_value(t, field(answer_to(&c, 41), "type"), "pong")
+}
+
+// Every client is pinged. One that answers stays, and one that says nothing
+// is closed.
+@(test)
+server_closes_silent_clients :: proc(t: ^testing.T) {
+	r, ok := server_start({name = "Test", fake = true, volume = 1, ping_every = 200 * time.Millisecond})
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	defer server_end(&r)
+	silent, dialed := dial(&r)
+	c, dialed2 := dial(&r)
+	testing.expect(t, dialed && dialed2)
+	if !dialed || !dialed2 {
+		return
+	}
+	defer hang_up(&silent)
+	defer hang_up(&c)
+	start := time.tick_now()
+	pings := 0
+	for time.tick_since(start) < 1500 * time.Millisecond {
+		obj := next_line(&c) or_break
+		if field(obj, "type") == "ping" {
+			pings += 1
+			say(&c, `{"cmd":"pong"}`)
+		}
+	}
+	testing.expect(t, !c.closed, "a client that answers stays")
+	testing.expectf(t, pings >= 4 && pings <= 8, "%d pings", pings)
+	pinged := false
+	for !silent.closed {
+		obj := next_line(&silent) or_break
+		pinged ||= field(obj, "type") == "ping"
+	}
+	testing.expect(t, pinged)
+	testing.expect(t, silent.closed, "a silent one is closed")
+}
+
+// A connection that says no hello is closed with an error, even while it
+// sends the hello a byte at a time or one without an end.
+@(test)
+server_waits_only_so_long_for_a_hello :: proc(t: ^testing.T) {
+	r, ok := server_start({name = "Test", fake = true, volume = 1, hello_wait = 400 * time.Millisecond})
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	defer server_end(&r)
+	stays, _ := dial(&r)
+	defer hang_up(&stays)
+	quiet, connected := connect(&r)
+	testing.expect(t, connected)
+	defer hang_up(&quiet)
+	slow, connected2 := connect(&r)
+	testing.expect(t, connected2)
+	defer hang_up(&slow)
+	start := time.tick_now()
+	for time.tick_since(start) < 300 * time.Millisecond {
+		net.send_tcp(slow.socket, {' '})
+		time.sleep(50 * time.Millisecond)
+	}
+	for c in ([]^Conn{&quiet, &slow}) {
+		testing.expect_value(t, error_next(c), server.HELLO_LATE)
+		next_line(c)
+		testing.expect(t, c.closed)
+	}
+	testing.expect(t, time.tick_since(start) < 2 * time.Second)
+
+	long, connected3 := connect(&r)
+	testing.expect(t, connected3)
+	defer hang_up(&long)
+	net.send_tcp(long.socket, transmute([]u8)strings.repeat("x", server.MAX_HELLO + 1, context.temp_allocator))
+	testing.expect_value(t, error_next(&long), "That line is too long.")
+
+	say(&stays, `{"cmd":"ping","id":1}`)
+	testing.expect_value(t, field(answer_to(&stays, 1), "type"), "pong")
+}
+
+// Past MAX_CLIENTS a connection gets an error, until another one ends.
+@(test)
+server_limits_connections :: proc(t: ^testing.T) {
+	r, ok := server_start({name = "Test", fake = true, volume = 1})
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	defer server_end(&r)
+	conns: [server.MAX_CLIENTS]Conn
+	defer for &c in conns {
+		hang_up(&c)
+	}
+	for &c in conns {
+		connected: bool
+		c, connected = connect(&r)
+		testing.expect(t, connected)
+		hello, _ := next_line(&c)
+		testing.expect_value(t, field(hello, "type"), "hello")
+	}
+	extra, _ := connect(&r)
+	defer hang_up(&extra)
+	testing.expect_value(t, error_next(&extra), server.TOO_MANY_CLIENTS)
+	next_line(&extra)
+	testing.expect(t, extra.closed)
+
+	net.close(conns[0].socket)
+	start := time.tick_now()
+	again := false
+	for !again && time.tick_since(start) < 3 * time.Second {
+		c, _ := connect(&r)
+		defer hang_up(&c)
+		line, _ := next_line(&c)
+		again = field(line, "type") == "hello"
+	}
+	testing.expect(t, again, "there's room again")
+	conns[0].socket = net.dial_tcp(net.Endpoint{net.IP4_Loopback, r.srv.port}) or_else 0
+}
+
+// real_server is a server that plays m's FLAC with a login.
+@(private = "file")
+real_server :: proc(t: ^testing.T, s: ^tidal.Session) -> (r: Running, c: Conn, ok: bool) {
+	r, ok = server_start({name = "Test", session = s, volume = 1})
+	testing.expect(t, ok)
+	if !ok {
+		return
+	}
+	c, ok = dial(&r)
+	testing.expect(t, ok)
+	if !ok {
+		server_end(&r)
+	}
+	return
+}
+
+// A fault at TIDAL doesn't run through the queue: the track is asked for
+// again, and the status says why nothing plays, in the server's words.
+@(test)
+server_waits_out_a_fault_at_tidal :: proc(t: ^testing.T) {
+	m: Mock
+	mock_start(&m)
+	defer mock_stop(&m)
+	mock_flac(&m)
+	m.playback_faults = 2 // one for the first try, one for the second
+	s := session_at(m.base_url)
+	defer tidal.session_destroy(s)
+	r, c, ok := real_server(t, s)
+	if !ok {
+		return
+	}
+	defer server_end(&r)
+	defer hang_up(&c)
+	say(&c, play_line(3, 0))
+	st, waited := status_until(&c, proc(st: json.Object) -> bool {return field(st, "waiting") == server.WAITING_FAULT})
+	testing.expect(t, waited, "the status says TIDAL has a fault")
+	testing.expect_value(t, field(st, "state"), "playing")
+	testing.expect(t, !is_true(st, "advancing"))
+	for _ in 0 ..< 2 {
+		if st, ok = status_until(&c, proc(st: json.Object) -> bool {return is_true(st, "advancing")}); ok {
+			break
+		}
+	}
+	testing.expect(t, ok, "the track plays")
+	testing.expect_value(t, index_of(st), 0)
+	testing.expect_value(t, field(st, "message"), "")
+	testing.expect_value(t, field(st, "waiting"), "")
+}
+
+// The other reasons a track may have to wait each have their text.
+@(test)
+server_says_what_it_waits_for :: proc(t: ^testing.T) {
+	m: Mock
+	mock_start(&m)
+	defer mock_stop(&m)
+	mock_flac(&m)
+	flac := m.playback["LOSSLESS"]
+	s := session_at(m.base_url)
+	defer tidal.session_destroy(s)
+	r, c, ok := real_server(t, s)
+	if !ok {
+		return
+	}
+	defer server_end(&r)
+	defer hang_up(&c)
+	sync.atomic_store(&m.playback_drops, 1)
+	say(&c, play_line(3, 0))
+	_, ok = status_until(&c, proc(st: json.Object) -> bool {return field(st, "waiting") == server.WAITING_STREAM})
+	testing.expect(t, ok, "the first try")
+	_, ok = status_until(&c, proc(st: json.Object) -> bool {return field(st, "waiting") == server.WAITING_NETWORK})
+	testing.expect(t, ok, "the network")
+	say(&c, `{"cmd":"pause"}`)
+	st, _ := status_until(&c, proc(st: json.Object) -> bool {return field(st, "state") == "paused"})
+	testing.expect_value(t, field(st, "waiting"), "")
+	{
+		sync.guard(&m.mutex)
+		m.playback["LOSSLESS"] = {429, `{"userMessage":"SECRET"}`}
+	}
+	say(&c, `{"cmd":"next"}`)
+	_, ok = status_until(&c, proc(st: json.Object) -> bool {return field(st, "waiting") == server.WAITING_LIMIT})
+	testing.expect(t, ok, "a rate limit")
+	{
+		sync.guard(&m.mutex)
+		m.playback["LOSSLESS"] = flac
+	}
+	_, ok = status_until(&c, proc(st: json.Object) -> bool {return is_true(st, "advancing")})
+	testing.expect(t, ok, "it plays in the end")
+}
+
+// While the player waits for bytes the status says so once, with where the
+// track stands. Bytes that then come slower than they play don't bring a
+// status for each gap.
+@(test)
+server_says_when_the_audio_runs_dry :: proc(t: ^testing.T) {
+	m: Mock
+	mock_start(&m)
+	defer mock_stop(&m)
+	mock_flac(&m)
+	size := len(m.files["/a.flac"])
+	m.file_burst = size * 3 / 10 // about 1.5 s
+	m.file_chunk = size / 65 // 80 ms, every 100 ms
+	m.file_held = true
+	s := session_at(m.base_url)
+	defer tidal.session_destroy(s)
+	r, c, ok := real_server(t, s)
+	if !ok {
+		return
+	}
+	defer server_end(&r)
+	defer hang_up(&c)
+	say(&c, play_line(1, 0))
+	st: json.Object
+	st, ok = status_until(&c, proc(st: json.Object) -> bool {return is_true(st, "advancing")})
+	testing.expect(t, ok, "the track plays")
+	st, ok = status_until(&c, proc(st: json.Object) -> bool {return !is_true(st, "advancing")})
+	testing.expect(t, ok, "it runs dry")
+	testing.expect_value(t, field(st, "state"), "playing")
+	testing.expect_value(t, field(st, "waiting"), server.WAITING_AUDIO)
+	at, _ := st["position"].(json.Float)
+	testing.expectf(t, at > 1 && at < 2, "the position is where it stopped, not %v", at)
+
+	sync.atomic_store(&m.file_held, false)
+	start := time.tick_now()
+	statuses := 0
+	for time.tick_since(start) < 2500 * time.Millisecond {
+		before := len(c.buf)
+		chunk: [16 << 10]u8
+		n, _ := net.recv_tcp(c.socket, chunk[:])
+		append(&c.buf, ..chunk[:n])
+		statuses += strings.count(string(c.buf[before:]), "\n")
+	}
+	testing.expectf(t, statuses <= 6, "%d statuses in 2.5 s of gaps", statuses)
+
+	// All of it comes at once now: it plays on without a gap.
+	m.file_burst = 0
+	say(&c, `{"cmd":"seek","position":1}`)
+	st, ok = status_until(&c, proc(st: json.Object) -> bool {return is_true(st, "advancing")})
+	testing.expect(t, ok, "it plays on")
+}
+
+// Stopping the server while TIDAL answers a token refresh waits for the
+// answer, so the file has the new refresh token.
+@(test)
+server_keeps_a_token_rotated_while_it_stops :: proc(t: ^testing.T) {
+	context.logger.lowest_level = .Fatal
+	m: Mock
+	mock_start(&m)
+	defer mock_stop(&m)
+	mock_flac(&m)
+	dir := temp_dir(t)
+	defer os.remove_all(dir)
+	l := server.Login {
+		session = tidal.session_create(),
+		path    = fmt.tprintf("%s/session.json", dir),
+	}
+	defer tidal.session_destroy(l.session)
+	tidal.session_point_at(l.session, m.base_url)
+	l.session.config.api_oauth2_token = fmt.tprintf("%stoken", m.base_url)
+	testing.expect(t, expired_login(l.path))
+	result, _ := server.login_load(&l)
+	testing.expect_value(t, result, server.Login_Result.Ok)
+	auth := tidal.session_auth(l.session, context.temp_allocator)
+	testing.expect_value(t, auth.refresh_token, "refresh-1")
+	auth.expiry_time = time.time_add(time.now(), -time.Hour)
+	tidal.session_restore(l.session, auth)
+
+	m.token_delay = 1500 * time.Millisecond
+	r, c, ok := real_server(t, l.session)
+	if !ok {
+		return
+	}
+	defer hang_up(&c)
+	say(&c, play_line(1, 0))
+	start := time.tick_now()
+	for mock_count(&m, "POST /token") < 2 && time.tick_since(start) < 3 * time.Second {
+		time.sleep(5 * time.Millisecond)
+	}
+	testing.expect_value(t, mock_count(&m, "POST /token"), 2)
+	server_end(&r)
+	data, _ := os.read_entire_file(l.path, context.temp_allocator)
+	testing.expect(t, strings.contains(string(data), `"refresh_token": {"data": "refresh-2"}`), "the file has the new refresh token")
 }

@@ -19,6 +19,8 @@ import "base:runtime"
 import "core:fmt"
 import "core:log"
 import "core:math"
+import "core:math/rand"
+import "core:slice"
 import "core:strings"
 import "core:unicode/utf8"
 
@@ -76,6 +78,9 @@ Engine :: struct {
 	// track id. It isn't asked for again until it's current or the queue
 	// changes; serial is 0 for none.
 	next_failed:  Track,
+	// The next track drop_next took back last. The player may have decoded
+	// its start by then and go on to it all the same, see observe.
+	dropped:      u64,
 	paused:       bool,
 	status:       audio.Status,
 	seek_id:      u32, // waiting for this seek to show up in status
@@ -193,6 +198,7 @@ start :: proc(e: ^Engine, i: int, at: i64 = 0, paused := false) {
 	e.index = i
 	e.paused = paused
 	e.seek_id = 0
+	e.dropped = 0
 	e.message = {}
 	if next_failed(e, i) {
 		e.next_failed = {}
@@ -205,6 +211,8 @@ start :: proc(e: ^Engine, i: int, at: i64 = 0, paused := false) {
 		e.cur.at = from
 		if e.cur.resolved {
 			audio.play(e.player, source_of(e, &e.cur), from, paused)
+		} else {
+			audio.play(e.player, {serial = e.cur.serial}, from, paused)
 		}
 		return
 	}
@@ -375,12 +383,14 @@ drop_next :: proc(e: ^Engine) {
 	if e.next.serial == 0 || e.status.serial == e.next.serial {
 		return
 	}
+	e.dropped = e.next.serial
 	track_clear(&e.next)
 	audio.set_next(e.player, {})
 }
 
 // set_paused pauses or plays the current track. Playing at the end of the
-// queue starts it again from the top.
+// queue starts it again from the top, and playing a track that failed and
+// stopped the queue tries it again.
 set_paused :: proc(e: ^Engine, paused: bool) {
 	if !paused && ended(e) {
 		if first := audio.queue_next(e.entries, e.order, -1); first >= 0 {
@@ -389,6 +399,10 @@ set_paused :: proc(e: ^Engine, paused: bool) {
 		return
 	}
 	if e.index < 0 {
+		return
+	}
+	if !paused && e.cur.serial == 0 {
+		start(e, e.index)
 		return
 	}
 	e.paused = paused
@@ -488,6 +502,15 @@ observe :: proc(e: ^Engine, status: audio.Status) {
 		e.index = e.cur.item
 		e.seek_id = 0
 	}
+	// It went on to a track dropped too late to stop it. What should follow
+	// the current one plays in its place.
+	if e.dropped != 0 && st.serial == e.dropped {
+		if n := audio.queue_after(e.entries, e.order, e.index, e.repeat, user = false); n >= 0 {
+			start(e, n, paused = e.paused)
+		} else {
+			start_over(e)
+		}
+	}
 	// It wants the track after the current one.
 	if st.want_next && e.next.serial == 0 && st.serial == e.cur.serial {
 		if n := audio.queue_after(e.entries, e.order, e.index, e.repeat, user = false); n >= 0 && !next_failed(e, n) {
@@ -496,10 +519,12 @@ observe :: proc(e: ^Engine, status: audio.Status) {
 			resolve(e, &e.next)
 		}
 	}
-	// The queue ran out, or the next track wasn't ready in time.
+	// The queue ran out, or the next track wasn't ready in time. One still
+	// resolving becomes the current one, so the queue doesn't pass for ended
+	// while the host waits for the network.
 	if st.state == .Ended && st.serial == e.cur.serial && st.serial != 0 {
-		if n := audio.queue_after(e.entries, e.order, e.index, e.repeat, user = false); n >= 0 && e.next.serial == 0 {
-			start(e, n)
+		if n := audio.queue_after(e.entries, e.order, e.index, e.repeat, user = false); n >= 0 && !e.next.resolved {
+			start(e, n, paused = e.paused)
 		}
 	}
 	if err := st.error; err.serial != 0 && err.serial == e.cur.serial && err.serial != e.error_seen {
@@ -564,6 +589,111 @@ queue_moved :: proc(e: ^Engine, played: []Place) {
 		head[i] = queue_find(e, p.track, p.item)
 	}
 	reorder(e, head)
+}
+
+// start_over goes back to the first track in the order, paused. False if
+// there's none that can play.
+@(private = "file")
+start_over :: proc(e: ^Engine) -> bool {
+	first := audio.queue_next(e.entries, e.order, -1)
+	start(e, first, paused = true)
+	return first >= 0
+}
+
+// queue_edit replaces the queue with an edited copy of it: entries, and
+// order, which it fills in. moved is where each old entry is in entries, -1
+// for one taken out, and entries[first:][:added] are new. The host still
+// holds the old entries and order until it returns.
+//
+// The current track plays on. If it's taken out, the one that would have
+// followed it starts, paused if it was, or with none left after it, the
+// first in the order, paused. It returns false if nothing left can play, for
+// the host to reset the engine.
+//
+// The rest keep their play order. With shuffle on the new entries go right
+// after the current one if play_next is set, and otherwise at random places
+// after it and a preloaded next track.
+queue_edit :: proc(e: ^Engine, entries: []audio.Queue_Entry, order, moved: []int, first, added: int, play_next: bool) -> bool {
+	gone := moved[e.index] < 0
+	follower := -1
+	if gone {
+		at, _ := slice.linear_search(e.order, e.index)
+		for k in 1 ..< len(e.order) {
+			p := at + k
+			if p >= len(e.order) {
+				if e.repeat == .Off {
+					break
+				}
+				p -= len(e.order)
+			}
+			if i := e.order[p]; e.entries[i].id != 0 && moved[i] >= 0 {
+				follower = moved[i]
+				break
+			}
+		}
+	}
+
+	if e.shuffle {
+		n, cut := 0, 0
+		for i in e.order {
+			if moved[i] >= 0 {
+				order[n] = moved[i]
+				n += 1
+			}
+			if i == e.index || (!play_next && e.next.serial != 0 && i == e.next.item) {
+				cut = max(cut, n)
+			}
+		}
+		rest := slice.clone(order[cut:n], context.temp_allocator)
+		fresh := make([]int, added, context.temp_allocator)
+		for &f, i in fresh {
+			f = first + i
+		}
+		if !play_next {
+			rand.shuffle(fresh)
+		}
+		for &o in order[cut:] {
+			from := &fresh
+			if len(fresh) == 0 || (!play_next && rand.int_max(len(fresh) + len(rest)) >= len(fresh)) {
+				from = &rest
+			}
+			o = from[0]
+			from^ = from[1:]
+		}
+	} else {
+		for &o, i in order {
+			o = i
+		}
+	}
+	e.entries, e.order = entries, order
+
+	if e.next.serial != 0 {
+		if i := moved[e.next.item]; i >= 0 {
+			e.next.item = i
+		} else {
+			drop_next(e)
+		}
+	}
+	if e.next_failed.serial != 0 {
+		if i := moved[e.next_failed.item]; i >= 0 {
+			e.next_failed.item = i
+		} else {
+			e.next_failed = {}
+		}
+	}
+	if gone {
+		if follower < 0 {
+			return start_over(e)
+		}
+		start(e, follower, paused = e.paused)
+		return true
+	}
+	e.index = moved[e.index]
+	e.cur.item = e.index
+	if e.next.serial != 0 && e.next.item != audio.queue_after(e.entries, e.order, e.index, e.repeat, user = false) {
+		drop_next(e)
+	}
+	return true
 }
 
 // next_failed says whether queue item i is the next track that failed to
