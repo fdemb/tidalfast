@@ -281,57 +281,13 @@ api_override :: proc() -> string {
 	}
 }
 
-// is_loopback_url says whether url is http or https on 127.0.0.1, [::1]
-// or localhost, with an optional port and path.
-is_loopback_url :: proc(url: string) -> bool {
-	rest: string
-	switch {
-	case strings.has_prefix(url, "http://"):
-		rest = url[len("http://"):]
-	case strings.has_prefix(url, "https://"):
-		rest = url[len("https://"):]
-	case:
-		return false
-	}
-	if end := strings.index_any(rest, "/?#"); end >= 0 {
-		rest = rest[:end]
-	}
-	host, port := rest, ""
-	if strings.has_prefix(rest, "[") {
-		close := strings.index_byte(rest, ']')
-		if close < 0 {
-			return false
-		}
-		host, port = rest[1:close], rest[close + 1:]
-	} else if colon := strings.index_byte(rest, ':'); colon >= 0 {
-		host, port = rest[:colon], rest[colon:]
-	}
-	if port != "" {
-		if len(port) < 2 || port[0] != ':' {
-			return false
-		}
-		for c in port[1:] {
-			if c < '0' || c > '9' {
-				return false
-			}
-		}
-	}
-	return host == "127.0.0.1" || host == "::1" || strings.equal_fold(host, "localhost")
-}
+is_loopback_url :: tidal.is_loopback_url
 
 // session_open makes the session, pointed at d.api if set.
 session_open :: proc(d: ^Data) {
 	s := tidal.session_create(allocator = runtime.heap_allocator())
 	if api := small_str(&d.api); api != "" {
-		a := vmem.arena_allocator(&s.arena)
-		base := strings.concatenate({strings.trim_right(api, "/"), "/"}, a)
-		s.config.api_v1_location = base
-		s.config.api_v2_location = strings.concatenate({base, "v2/"}, a)
-		s.config.api_oauth2_token = strings.concatenate({base, "oauth2/token"}, a)
-		s.config.api_device_auth = strings.concatenate({base, "oauth2/device_authorization"}, a)
-		s.config.image_url = strings.concatenate({base, "images/%s/%dx%d.jpg"}, a)
-		s.config.api_pkce_auth = strings.concatenate({base, "authorize"}, a)
-		s.config.pkce_uri_redirect = strings.concatenate({base, "android/login/auth"}, a)
+		tidal.session_point_at(s, api)
 	}
 	tidal.session_set_login_attempt(s, u64(d.login_attempt))
 	s.on_auth_change = auth_changed

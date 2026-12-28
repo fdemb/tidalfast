@@ -1,0 +1,276 @@
+// tidalfast-server: plays TIDAL on this machine for TIDALfast on other
+// devices. See docs/server.md.
+package main
+
+import "core:c/libc"
+import "core:fmt"
+import "core:log"
+import "core:net"
+import "core:os"
+import "core:path/filepath"
+import "core:strconv"
+import "core:strings"
+import "core:sync"
+
+import server ".."
+import "../../tidal"
+
+USAGE :: `usage: tidalfast-server login [-state=DIR]
+       tidalfast-server run [-name=NAME] [-listen=ADDR:PORT] [-state=DIR] [-volume=0..1] [-fake] [-null]
+
+login   logs in to TIDAL in a browser on any device and keeps the login in
+        DIR/session.json, readable only by you
+run     plays what TIDALfast on another device sends it
+
+-listen   where to take connections, 127.0.0.1:7700 by default; 0.0.0.0:7700
+          for the whole network. Anyone who reaches the port can control
+          playback, though no login ever goes over it
+-name     what TIDALfast shows for this server, the host name by default
+-state    where the login is kept (default: ` + "$XDG_STATE_HOME/tidalfast-server" + `)
+-fake     play sine tones for any track, without a login
+-null     play to a silent device that keeps real time`
+
+DEFAULT_PORT :: 7700
+
+COMMIT :: #config(TIDALFAST_COMMIT, "unknown") // build.py sets it
+
+Args :: struct {
+	command: string,
+	name:    string,
+	listen:  string,
+	state:   string,
+	api:     string,
+	volume:  f32,
+	fake:    bool,
+	null:    bool,
+}
+
+main :: proc() {
+	context.logger = log.create_console_logger(.Info, {.Level, .Terminal_Color})
+	args, ok := parse_args(os.args[1:])
+	if !ok {
+		fmt.eprintln(USAGE)
+		os.exit(2)
+	}
+	switch args.command {
+	case "login":
+		os.exit(login(&args))
+	case "run":
+		os.exit(serve(&args))
+	}
+	fmt.eprintln(USAGE)
+	os.exit(2)
+}
+
+parse_args :: proc(list: []string) -> (a: Args, ok: bool) {
+	if len(list) == 0 {
+		return {}, false
+	}
+	a.command = list[0]
+	a.volume = 1
+	a.listen = fmt.tprintf("127.0.0.1:%d", DEFAULT_PORT)
+	for arg in list[1:] {
+		key, _, value := strings.partition(strings.trim_left(arg, "-"), "=")
+		switch key {
+		case "name":
+			a.name = value
+		case "listen":
+			a.listen = value
+		case "state":
+			a.state = value
+		case "api":
+			a.api = value
+		case "volume":
+			v, vok := strconv.parse_f32(value)
+			if !vok {
+				return {}, false
+			}
+			a.volume = clamp(v, 0, 1)
+		case "fake":
+			a.fake = true
+		case "null":
+			a.null = true
+		case:
+			return {}, false
+		}
+	}
+	if a.state == "" {
+		a.state = state_dir()
+	}
+	if a.name == "" {
+		a.name = host_name()
+	}
+	return a, a.state != ""
+}
+
+// state_dir is where the login is kept when -state doesn't say.
+state_dir :: proc() -> string {
+	when ODIN_OS == .Windows {
+		base := os.get_env("LOCALAPPDATA", context.temp_allocator)
+	} else when ODIN_OS == .Darwin {
+		home := os.get_env("HOME", context.temp_allocator)
+		base := join({home, "Library", "Application Support"}) if home != "" else ""
+	} else {
+		base := os.get_env("XDG_STATE_HOME", context.temp_allocator)
+		if base == "" {
+			if home := os.get_env("HOME", context.temp_allocator); home != "" {
+				base = join({home, ".local", "state"})
+			}
+		}
+	}
+	if base == "" {
+		return ""
+	}
+	return join({base, "tidalfast-server"})
+}
+
+join :: proc(parts: []string) -> string {
+	path, _ := filepath.join(parts, context.temp_allocator)
+	return path
+}
+
+host_name :: proc() -> string {
+	for key in ([]string{"TIDALFAST_SERVER_NAME", "COMPUTERNAME", "HOSTNAME"}) {
+		if v := os.get_env(key, context.temp_allocator); v != "" {
+			return v
+		}
+	}
+	when ODIN_OS == .Linux {
+		if data, err := os.read_entire_file("/etc/hostname", context.temp_allocator); err == nil {
+			if name := strings.trim_space(string(data)); name != "" {
+				return name
+			}
+		}
+	}
+	return "TIDALfast server"
+}
+
+session_path :: proc(a: ^Args) -> string {
+	return join({a.state, "session.json"})
+}
+
+// open_session makes the session, pointed at -api when a debug build is
+// given one on this machine.
+open_session :: proc(a: ^Args) -> (s: ^tidal.Session, ok: bool) {
+	s = tidal.session_create()
+	if a.api != "" {
+		when !ODIN_DEBUG {
+			fmt.eprintln("tidalfast-server: release builds don't take -api")
+			tidal.session_destroy(s)
+			return nil, false
+		} else {
+			if !tidal.is_loopback_url(a.api) {
+				fmt.eprintln("tidalfast-server: -api must be an http(s) URL on 127.0.0.1, ::1 or localhost")
+				tidal.session_destroy(s)
+				return nil, false
+			}
+			tidal.session_point_at(s, a.api)
+		}
+	}
+	return s, true
+}
+
+login :: proc(a: ^Args) -> int {
+	s, ok := open_session(a)
+	if !ok {
+		return 2
+	}
+	defer tidal.session_destroy(s)
+	if err := os.make_directory_all(a.state, {.Read_User, .Write_User, .Execute_User}); err != nil && err != .Exist {
+		fmt.eprintfln("tidalfast-server: can't make %s: %v", a.state, err)
+		return 1
+	}
+	fmt.println("Open this address in a browser on any device and log in to TIDAL:\n")
+	fmt.println(tidal.pkce_login_url(s, context.temp_allocator))
+	fmt.println("\nTIDAL then shows a page that says \"Oops\". Copy that page's whole address from the")
+	fmt.println("browser's address bar and paste it here.\n")
+	redirect := os.get_env("TIDALFAST_PKCE_REDIRECT", context.temp_allocator) when ODIN_DEBUG else ""
+	if redirect == "" {
+		redirect = tidal.default_read_line("Address: ", context.temp_allocator)
+	}
+	if err := tidal.login_pkce_complete(s, strings.trim_space(redirect)); err != nil {
+		fmt.eprintln("tidalfast-server: the login failed:", tidal.error_string(err, context.temp_allocator))
+		return 1
+	}
+	if err := tidal.session_save_file(s, session_path(a)); err != nil {
+		fmt.eprintln("tidalfast-server: couldn't save the login:", tidal.error_string(err, context.temp_allocator))
+		return 1
+	}
+	fmt.printfln("Logged in. The login is in %s.", session_path(a))
+	return 0
+}
+
+// The running server, for the signal handler.
+running: ^server.Server
+
+on_signal :: proc "c" (sig: i32) {
+	if srv := (^server.Server)(sync.atomic_load(cast(^rawptr)&running)); srv != nil {
+		server.stop(srv)
+	}
+}
+
+Saver :: struct {
+	mutex: sync.Mutex,
+	path:  string,
+}
+
+// save_login writes the tokens again after a refresh, since TIDAL may
+// rotate the refresh token.
+save_login :: proc(s: ^tidal.Session, data: rawptr) {
+	saver := (^Saver)(data)
+	sync.guard(&saver.mutex)
+	if err := tidal.session_save_file(s, saver.path); err != nil {
+		log.errorf("server: couldn't save the login: %s", tidal.error_summary(err, context.temp_allocator))
+	}
+}
+
+serve :: proc(a: ^Args) -> int {
+	ep, ok := net.parse_endpoint(a.listen)
+	if !ok {
+		fmt.eprintln("tidalfast-server: -listen wants an address and a port, such as 0.0.0.0:7700")
+		return 2
+	}
+	opts := server.Options {
+		name        = a.name,
+		listen      = ep,
+		fake        = a.fake,
+		null_output = a.null || os.get_env("TIDALFAST_AUDIO_NULL", context.temp_allocator) != "",
+		volume      = a.volume,
+		capture     = os.get_env("TIDALFAST_AUDIO_CAPTURE", context.temp_allocator),
+	}
+	saver := Saver {
+		path = strings.clone(session_path(a)),
+	}
+	defer delete(saver.path)
+	if !a.fake {
+		s, sok := open_session(a)
+		if !sok {
+			return 2
+		}
+		if err := tidal.session_load_file(s, saver.path); err != nil {
+			fmt.eprintln("tidalfast-server: not logged in. Run: tidalfast-server login")
+			tidal.session_destroy(s)
+			return 1
+		}
+		s.on_auth_change = save_login
+		s.on_auth_change_data = &saver
+		opts.session = s
+	}
+	defer if opts.session != nil {
+		tidal.session_destroy(opts.session)
+	}
+	log.infof("server: tidalfast-server at commit %s", COMMIT)
+	srv, err := server.create(opts)
+	if err != nil {
+		fmt.eprintfln("tidalfast-server: can't listen on %s: %v", a.listen, err)
+		return 1
+	}
+	sync.atomic_store(cast(^rawptr)&running, srv)
+	libc.signal(libc.SIGINT, on_signal)
+	libc.signal(libc.SIGTERM, on_signal)
+	server.run(srv)
+	sync.atomic_store(cast(^rawptr)&running, nil)
+	server.destroy(srv)
+	log.info("server: stopped")
+	return 0
+}

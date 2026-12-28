@@ -5,7 +5,7 @@ TIDALfast is a native TIDAL client in Odin for macOS and Linux, with a first Win
 ## Build and test
 
 ```
-./build.py              # debug build/tidalfast
+./build.py              # debug build/tidalfast, and build/tidalfast-server
 ./build.py release      # optimized
 ./build.py measure      # the measurement app, mock server and tool in build/measure/
 ./build.py dist         # TIDALfast.app and .dmg, or the AppImage, in build/dist/

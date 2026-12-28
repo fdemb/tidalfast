@@ -4,8 +4,8 @@
 //     TIDALFAST_API=http://127.0.0.1:8787 ./build/tidalfast
 //
 // It serves the device-code login (approved a few seconds after the code is
-// first polled), token refresh with rotated refresh tokens, the session and
-// user, 1433 liked tracks (100 a page at most, three of them unavailable
+// first polled), token refresh with rotated refresh tokens, the session,
+// the user and their subscription, 1433 liked tracks (100 a page at most, three of them unavailable
 // and left out of their pages as TIDAL does), a list of playlists with one long one, their tracks,
 // generated JPEG covers at any size under /images, and playback: LOSSLESS
 // playbackinfopostpaywall answers whose BTS manifest points at FLAC files
@@ -500,6 +500,10 @@ route :: proc(req: ^Request) -> Response {
 		return json_response(200, fmt.tprintf(`{{"sessionId":"00000000-0000-4000-8000-000000000001","countryCode":"PL","userId":%d}}`, USER_ID))
 	case path == fmt.tprintf("/users/%d", USER_ID):
 		return json_response(200, fmt.tprintf(`{{"id":%d,"username":"mock","firstName":"Mock","lastName":"User","email":"mock@example.com"}}`, USER_ID))
+	case path == fmt.tprintf("/users/%d/subscription", USER_ID):
+		// tidal.check_login asks for it, as tidalfast-server does before
+		// it saves a login.
+		return json_response(200, `{"status":"ACTIVE","subscription":{"type":"HIFI"},"highestSoundQuality":"HI_RES_LOSSLESS"}`)
 	case strings.has_prefix(path, "/tracks/") && strings.has_suffix(path, "/playbackinfopostpaywall"):
 		id, _ := parse_i(strings.trim_suffix(strings.trim_prefix(path, "/tracks/"), "/playbackinfopostpaywall"))
 		quality := req.query["audioquality"] or_else "?"

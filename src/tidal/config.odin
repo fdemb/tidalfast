@@ -6,6 +6,8 @@ import "core:encoding/base64"
 import "core:fmt"
 import "core:log"
 import "core:mem"
+import vmem "core:mem/virtual"
+import "core:strings"
 
 Quality :: enum {
 	Low_96k,
@@ -179,4 +181,58 @@ double_b64 :: proc(a, b: string, allocator: mem.Allocator) -> string {
 	copy(joined[len(x):], y)
 	out, _ := base64.decode(string(joined), allocator = allocator)
 	return string(out)
+}
+
+// session_point_at sends every request, login and image of s to base
+// instead of TIDAL, such as tests/mock_tidal. Call it before the session
+// is used. The login goes there too, so only point a session at a server
+// on this machine (is_loopback_url).
+session_point_at :: proc(s: ^Session, base: string) {
+	a := vmem.arena_allocator(&s.arena)
+	b := strings.concatenate({strings.trim_right(base, "/"), "/"}, a)
+	s.config.api_v1_location = b
+	s.config.api_v2_location = strings.concatenate({b, "v2/"}, a)
+	s.config.api_oauth2_token = strings.concatenate({b, "oauth2/token"}, a)
+	s.config.api_device_auth = strings.concatenate({b, "oauth2/device_authorization"}, a)
+	s.config.image_url = strings.concatenate({b, "images/%s/%dx%d.jpg"}, a)
+	s.config.api_pkce_auth = strings.concatenate({b, "authorize"}, a)
+	s.config.pkce_uri_redirect = strings.concatenate({b, "android/login/auth"}, a)
+}
+
+// is_loopback_url says whether url is http or https on 127.0.0.1, [::1]
+// or localhost, with an optional port and path.
+is_loopback_url :: proc(url: string) -> bool {
+	rest: string
+	switch {
+	case strings.has_prefix(url, "http://"):
+		rest = url[len("http://"):]
+	case strings.has_prefix(url, "https://"):
+		rest = url[len("https://"):]
+	case:
+		return false
+	}
+	if end := strings.index_any(rest, "/?#"); end >= 0 {
+		rest = rest[:end]
+	}
+	host, port := rest, ""
+	if strings.has_prefix(rest, "[") {
+		close := strings.index_byte(rest, ']')
+		if close < 0 {
+			return false
+		}
+		host, port = rest[1:close], rest[close + 1:]
+	} else if colon := strings.index_byte(rest, ':'); colon >= 0 {
+		host, port = rest[:colon], rest[colon:]
+	}
+	if port != "" {
+		if len(port) < 2 || port[0] != ':' {
+			return false
+		}
+		for c in port[1:] {
+			if c < '0' || c > '9' {
+				return false
+			}
+		}
+	}
+	return host == "127.0.0.1" || host == "::1" || strings.equal_fold(host, "localhost")
 }

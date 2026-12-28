@@ -2,7 +2,8 @@
 """Builds TIDALfast on macOS, Linux and Windows.
 
 ./build.py              debug build of the app: build/tidalfast, or
-                        build/windows/tidalfast.exe on Windows
+                        build/windows/tidalfast.exe on Windows, and of the
+                        headless player next to it, tidalfast-server
 ./build.py release      optimized build
 ./build.py measure      what tools/measure runs: an optimized app in build/measure/app that
                         also reads TIDALFAST_API, the mock server and the measure tool
@@ -269,6 +270,12 @@ def check_odin_version():
 		print(f"{PROG}: warning: the project builds with Odin {want}, and this is {have.split()[-1]}", file=sys.stderr)
 
 
+def build_server(b, out, *flags):
+	"""tidalfast-server, the headless player other devices control (docs/server.md)."""
+	run("odin", "build", os.path.join("src", "server", "cmd"), f"-out:{out}", "-vet", "-strict-style",
+		b.odin_flags(), b.app_flags, flags)
+
+
 # macOS and Linux
 
 def build_unix(b):
@@ -399,6 +406,7 @@ def build_linux(b):
 	shell_objects(os.path.join(b.out, "shell"), clang_flags)
 	app_build(os.path.join(b.out, "tidalfast.tmp"), os.path.join(b.out, "shell"), b.odin_flags())
 	os.replace(os.path.join(b.out, "tidalfast.tmp"), os.path.join(b.out, "tidalfast"))
+	build_server(b, os.path.join(b.out, "tidalfast-server"))
 	run("odin", "build", "tools/measure", f"-out:{b.out}/measure/measure", "-vet", "-strict-style")
 
 
@@ -486,6 +494,7 @@ def build_macos(b):
 	if sign_identity:
 		run("codesign", "--force", "--sign", sign_identity, "--identifier", BUNDLE_ID, f"{out}/tidalfast.tmp")
 	os.replace(f"{out}/tidalfast.tmp", f"{out}/tidalfast")
+	build_server(b, f"{out}/tidalfast-server", f"-minimum-os-version:{MACOS_MIN}")
 	run("odin", "build", "tools/measure", f"-out:{out}/measure/measure", "-vet", "-strict-style")
 
 
@@ -557,6 +566,8 @@ def build_windows(b):
 	linker_flags = " ".join([f"/subsystem:{subsystem}", "/ignore:4099"] + objects + [res, WINDOWS_LIBS])
 	run("odin", "build", join("src", "app"), f"-out:{out}", "-target:windows_amd64", WINDOWS_LINKER,
 		"-vet", "-strict-style", flags, b.app_flags, f"-extra-linker-flags:{linker_flags}")
+	if b.target == "all":
+		build_server(b, join(out_dir, "tidalfast-server.exe"), "-target:windows_amd64", WINDOWS_LINKER)
 	if b.target == "dist":
 		archive = join(b.out, "dist", f"TIDALfast-{b.version}-windows-x86_64.zip")
 		with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:

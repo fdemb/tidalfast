@@ -102,7 +102,7 @@ small_str :: proc(s: ^Small) -> string {
 }
 
 // reset forgets the tracks and the place in the queue, as at start. The
-// player, hooks, settings, serials and queue_gen stay.
+// player, hooks, fake, settings, serials and queue_gen stay.
 reset :: proc(e: ^Engine) {
 	if e.player != nil {
 		audio.stop(e.player)
@@ -112,6 +112,7 @@ reset :: proc(e: ^Engine) {
 	e^ = {
 		player    = e.player,
 		hooks     = e.hooks,
+		fake      = e.fake,
 		shuffle   = e.shuffle,
 		repeat    = e.repeat,
 		serial    = e.serial,
