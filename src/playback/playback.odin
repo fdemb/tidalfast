@@ -27,6 +27,11 @@ import "../tidal"
 
 FAKE_TONE_SECONDS :: 30
 
+// Positions stop here, far past any track, so that one in samples fits an
+// i64 at any rate, multiplied by another rate too.
+MAX_POSITION :: 7 * 24 * 60 * 60 // seconds
+MAX_RATE :: 768000
+
 // Track is a queue entry the player knows or is about to.
 Track :: struct {
 	serial:    u64, // 0 for none
@@ -172,12 +177,19 @@ reorder :: proc(e: ^Engine, head: []int) {
 	audio.queue_order(e.order, head if e.shuffle else nil, e.shuffle)
 }
 
+// clean_position is seconds as a position the engine can take: from 0 to
+// MAX_POSITION, and 0 for NaN.
+clean_position :: proc(seconds: f64) -> f64 {
+	return min(seconds, MAX_POSITION) if seconds > 0 else 0
+}
+
 // start makes queue item i the current track, from sample at, and plays
 // it unless paused is set.
 start :: proc(e: ^Engine, i: int, at: i64 = 0, paused := false) {
 	if i < 0 || i >= len(e.entries) || e.entries[i].id == 0 {
 		return
 	}
+	from := clamp(at, 0, MAX_POSITION * MAX_RATE)
 	e.index = i
 	e.paused = paused
 	e.seek_id = 0
@@ -190,19 +202,19 @@ start :: proc(e: ^Engine, i: int, at: i64 = 0, paused := false) {
 		track_clear(&e.cur)
 		e.cur = e.next
 		e.next = {}
-		e.cur.at = at
+		e.cur.at = from
 		if e.cur.resolved {
-			audio.play(e.player, source_of(e, &e.cur), at, paused)
+			audio.play(e.player, source_of(e, &e.cur), from, paused)
 		}
 		return
 	}
 	track_clear(&e.cur)
 	track_clear(&e.next)
 	e.serial += 1
-	e.cur = {serial = e.serial, queue = e.queue_gen, item = i, track = e.entries[i].id, at = at}
+	e.cur = {serial = e.serial, queue = e.queue_gen, item = i, track = e.entries[i].id, at = from}
 	// Silence until the stream resolves, rather than more of the old track.
 	if !e.fake {
-		audio.play(e.player, {serial = e.cur.serial}, at, paused)
+		audio.play(e.player, {serial = e.cur.serial}, from, paused)
 	}
 	resolve(e, &e.cur)
 }
@@ -387,14 +399,15 @@ seek :: proc(e: ^Engine, seconds: f64) {
 	if e.cur.serial == 0 {
 		return
 	}
-	at := max(seconds, 0)
+	at := clean_position(seconds)
 	rate := e.cur.rate if e.cur.rate > 0 else 44100
 	if e.status.serial == e.cur.serial && e.status.rate > 0 {
 		rate = e.status.rate
 	}
 	sample := i64(at * f64(rate))
 	if !e.cur.resolved {
-		e.cur.at = sample
+		// stream_resolved converts it from this rate to the stream's.
+		e.cur.at, e.cur.rate = sample, rate
 		// The silent placeholder holds the position status reports.
 		if !e.fake {
 			audio.play(e.player, {serial = e.cur.serial}, sample, e.paused)

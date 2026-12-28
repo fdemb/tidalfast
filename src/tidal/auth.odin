@@ -471,14 +471,23 @@ login_pkce :: proc(s: ^Session, print_fn: Print_Proc = default_print, read_line:
 
 // ---- Session file ----
 
-// session_save_file writes the login state as JSON. The file is only
-// readable by the current user.
-session_save_file :: proc(s: ^Session, path: string) -> (err: Error) {
-	scratch_begin(context.allocator)
+// session_save_file asks TIDAL whether the login is valid and writes it
+// with session_write_file.
+session_save_file :: proc(s: ^Session, path: string) -> Error {
 	if !check_login(s) {
 		return make_error(.Not_Logged_In, "No valid session to save")
 	}
+	return session_write_file(s, path)
+}
+
+// session_write_file writes the login state as JSON, without a request, so
+// on_auth_change can call it. The file is only readable by the current user.
+session_write_file :: proc(s: ^Session, path: string) -> (err: Error) {
+	scratch_begin(context.allocator)
 	a := session_auth(s, context.temp_allocator)
+	if a.access_token == "" && a.session_id == "" {
+		return make_error(.Not_Logged_In, "No login to save")
+	}
 	b := strings.builder_make(context.temp_allocator)
 	field :: proc(b: ^strings.Builder, key: string, value: string, null_if_empty := true) {
 		fmt.sbprintf(b, "%q: {{\"data\": ", key)

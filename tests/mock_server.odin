@@ -78,6 +78,8 @@ Mock :: struct {
 	token_form: map[string]string, // the last POST to /token or /oauth2/token, decoded
 	// playbackinfopostpaywall's answer for each audioquality; 404 for others.
 	playback:   map[string]Mock_Answer,
+	playback_delay: time.Duration, // before it answers
+	playback_drops: int, // this many of its requests get no answer, as with a bad network
 	// Paths answered with these instead of their route, such as a failure.
 	// A key with ?offset=n answers only that page, before its path's.
 	// A request with a filter is looked up as "path?filter=value".
@@ -259,6 +261,13 @@ mock_handle :: proc(m: ^Mock, client: net.TCP_Socket) {
 		clear_query(&m.token_form, m.allocator)
 		for k, v in req.form {
 			m.token_form[strings.clone(k, m.allocator)] = strings.clone(v, m.allocator)
+		}
+	}
+	if strings.has_suffix(req.path, "/playbackinfopostpaywall") {
+		time.sleep(m.playback_delay)
+		if sync.atomic_load(&m.playback_drops) > 0 {
+			sync.atomic_sub(&m.playback_drops, 1)
+			return
 		}
 	}
 	status, body, out_etag := mock_route(m, req, target)

@@ -6,15 +6,17 @@ package server
 // as in the app.
 //
 // Threads: the main loop (run) owns the engine, the queue and the client
-// list. An accept thread takes connections, a reader thread per client turns
-// its lines into Commands for the inbox, and a worker resolves streams. Each
-// of them, and the player, wakes the main loop through wake_gen, which
-// sleeps otherwise, so an idle server uses no CPU.
+// list. An accept thread takes connections. Each client has a reader thread,
+// which turns its lines into Commands for the inbox, and a writer thread,
+// which sends it what the main loop and the reader left for it. A worker
+// resolves streams. The main loop sleeps until one of them or the player
+// wakes it through wake_gen, so an idle server uses no CPU.
 //
 // The protocol is in protocol.odin. Nothing on it carries a token: the
 // login stays in the server's session file.
 
 import "base:runtime"
+import "core:bytes"
 import "core:log"
 import vmem "core:mem/virtual"
 import "core:net"
@@ -50,9 +52,9 @@ Item :: struct {
 }
 
 Command_Kind :: enum u8 {
-	Joined, // from the accept thread: client connected
-	Gone, // from its reader: client disconnected
-	Unreadable, // from its reader: a line that isn't a command
+	Joined, // from the accept thread: a connection on socket
+	Gone, // from client's reader, which is about to return: its writer has
+	Hello, // a client's first line
 	Play,
 	Pause,
 	Resume,
@@ -69,6 +71,8 @@ Command_Kind :: enum u8 {
 Command :: struct {
 	kind:     Command_Kind,
 	client:   ^Client,
+	socket:   net.TCP_Socket, // Joined
+	peer:     net.Endpoint, // Joined
 	items:    []Item, // Play, in arena
 	arena:    ^vmem.Arena, // Play: holds items; the queue takes it over
 	index:    int, // Play: the item to start at
@@ -79,16 +83,32 @@ Command :: struct {
 	repeat:   audio.Repeat, // Repeat
 }
 
+// Client is a connection. The main loop makes it and frees it, both of its
+// threads gone by then. All of it is on the heap allocator, since three
+// threads touch it.
 Client :: struct {
-	srv:    ^Server,
-	socket: net.TCP_Socket,
-	peer:   net.Endpoint,
-	thread: ^thread.Thread,
+	srv:       ^Server,
+	socket:    net.TCP_Socket,
+	peer:      net.Endpoint,
+	reader:    ^thread.Thread,
+	writer:    ^thread.Thread,
+	greeted:   bool, // it said hello, so it gets statuses; the main loop's
+
+	mutex:     sync.Mutex, // guards the rest
+	unsent:    sync.Cond, // there's something to write, or finishing
+	lines:     [dynamic]u8, // the hello and errors, sent in order
+	status:    [dynamic]u8, // the latest status, if it hasn't gone out
+	finishing: bool, // the writer returns once it has sent what's there
 }
+
+// MAX_UNSENT bounds a client's lines, past which it's closed. It only gets
+// there by sending lines the server can't read and not reading the answers.
+MAX_UNSENT :: 256 << 10
 
 Resolve_Job :: struct {
 	serial: u64,
 	track:  i64,
+	tries:  int, // that failed for a reason that may pass
 }
 
 Resolve_Result :: struct {
@@ -119,6 +139,10 @@ Server :: struct {
 	clients:   [dynamic]^Client, // the main loop's
 	mutex:     sync.Mutex,
 	inbox:     [dynamic]Command, // guarded by mutex
+	// The serials of the engine's current and next tracks, guarded by
+	// mutex. The worker leaves streams for any other alone.
+	wanted:    [2]u64,
+	rewanted:  sync.Cond, // wanted changed, or destroy
 	resolves:  jobs.Queue(Resolve_Job, 8),
 	results:   jobs.Queue(Resolve_Result, 8),
 	stopping:  bool, // atomic
@@ -146,8 +170,8 @@ create :: proc(opts: Options) -> (srv: ^Server, err: net.Network_Error) {
 		srv.port = ep.port
 	}
 	srv.volume = clamp(opts.volume, 0, 1)
-	srv.inbox = make([dynamic]Command)
-	srv.clients = make([dynamic]^Client)
+	srv.inbox = make([dynamic]Command, runtime.heap_allocator())
+	srv.clients = make([dynamic]^Client, runtime.heap_allocator())
 	e := &srv.engine
 	e.index = -1
 	e.fake = opts.fake
@@ -168,18 +192,25 @@ stop :: proc "contextless" (srv: ^Server) {
 // frees srv, after run has returned.
 destroy :: proc(srv: ^Server) {
 	sync.atomic_store(&srv.stopping, true)
-	// accept() doesn't return for a closed socket everywhere; a connection
-	// of our own ends it.
-	if c, err := net.dial_tcp(net.Endpoint{address = net.IP4_Loopback, port = srv.port}); err == nil {
-		net.close(c)
-	}
+	accept_end(srv)
 	thread.join(srv.acceptor)
 	thread.destroy(srv.acceptor)
 	net.close(srv.listener)
 	jobs.stop(&srv.resolves)
 	jobs.stop(&srv.results)
+	{
+		sync.guard(&srv.mutex)
+		sync.cond_broadcast(&srv.rewanted)
+	}
+	// A request in flight could take its whole timeout.
+	if srv.opts.session != nil {
+		tidal.session_abort(srv.opts.session, true)
+	}
 	thread.join(srv.worker)
 	thread.destroy(srv.worker)
+	if srv.opts.session != nil {
+		tidal.session_abort(srv.opts.session, false)
+	}
 	for {
 		res, ok := jobs.try_pop(&srv.results)
 		if !ok {
@@ -187,25 +218,17 @@ destroy :: proc(srv: ^Server) {
 		}
 		arena_free(res.arena)
 	}
-	// Commands still in the inbox may name clients joined since; take them
-	// in so each one is closed once.
-	for cmd in take_inbox(srv) {
-		#partial switch cmd.kind {
-		case .Joined:
-			append(&srv.clients, cmd.client)
-		case .Gone:
-			if i, found := slice.linear_search(srv.clients[:], cmd.client); found {
-				unordered_remove(&srv.clients, i)
-			}
-			client_free(cmd.client)
-		}
-		arena_free(cmd.arena)
-	}
 	for c in srv.clients {
 		net.shutdown(c.socket, .Both)
 	}
 	for c in srv.clients {
 		client_free(c)
+	}
+	for cmd in take_inbox(srv) {
+		if cmd.kind == .Joined {
+			net.close(cmd.socket)
+		}
+		arena_free(cmd.arena)
 	}
 	delete(srv.clients)
 	delete(srv.inbox)
@@ -214,6 +237,36 @@ destroy :: proc(srv: ^Server) {
 	arena_free(srv.arena)
 	delete(srv.opts.name)
 	free(srv)
+}
+
+// accept_end makes the accept thread's accept return, now that stopping is
+// set.
+@(private)
+accept_end :: proc(srv: ^Server) {
+	when ODIN_OS == .Linux {
+		net.shutdown(srv.listener, .Both)
+	} else {
+		// Neither a shutdown nor a close ends accept everywhere. A
+		// connection of our own does.
+		ep, err := net.bound_endpoint(srv.listener)
+		if err != nil {
+			ep = srv.opts.listen
+			ep.port = srv.port
+		}
+		switch a in ep.address {
+		case net.IP4_Address:
+			if a == net.IP4_Any {
+				ep.address = net.IP4_Loopback
+			}
+		case net.IP6_Address:
+			if a == net.IP6_Any {
+				ep.address = net.IP6_Loopback
+			}
+		}
+		if c, dial_err := net.dial_tcp(ep); dial_err == nil {
+			net.close(c)
+		}
+	}
 }
 
 // run serves until stop.
@@ -249,11 +302,14 @@ step :: proc(srv: ^Server) {
 		arena_free(res.arena)
 	}
 	playback.observe(&srv.engine, audio.status(srv.engine.player))
+	wanted_set(srv)
 	if key := status_key(srv); key != srv.sent_key {
 		srv.sent_key = key
 		line := status_line(srv, context.temp_allocator)
 		for c in srv.clients {
-			send(c, line)
+			if c.greeted {
+				send_status(c, line)
+			}
 		}
 	}
 }
@@ -283,12 +339,16 @@ apply :: proc(srv: ^Server, cmd: ^Command) {
 	e := &srv.engine
 	switch cmd.kind {
 	case .Joined:
-		append(&srv.clients, cmd.client)
-		log.infof("server: a client connected from %s", net.endpoint_to_string(cmd.client.peer, context.temp_allocator))
-		send(cmd.client, hello_line(srv, context.temp_allocator))
-		send(cmd.client, status_line(srv, context.temp_allocator))
-	case .Unreadable:
-		send(cmd.client, error_line("That line isn't a command the server knows. Each command is one JSON object on one line.", context.temp_allocator))
+		c := client_new(srv, cmd.socket, cmd.peer)
+		if c == nil {
+			log.error("server: couldn't start a client's threads")
+			return
+		}
+		append(&srv.clients, c)
+		log.infof("server: a client connected from %s", net.endpoint_to_string(cmd.peer, context.temp_allocator))
+	case .Hello:
+		cmd.client.greeted = true
+		send_status(cmd.client, status_line(srv, context.temp_allocator))
 	case .Gone:
 		if i, found := slice.linear_search(srv.clients[:], cmd.client); found {
 			unordered_remove(&srv.clients, i)
@@ -334,11 +394,6 @@ apply :: proc(srv: ^Server, cmd: ^Command) {
 queue_take :: proc(srv: ^Server, cmd: ^Command) {
 	e := &srv.engine
 	n := len(cmd.items)
-	if cmd.index < 0 || cmd.index >= n {
-		arena_free(cmd.arena)
-		cmd.arena = nil
-		return
-	}
 	// The engine's tracks point into the old queue's entries.
 	playback.reset(e)
 	arena_free(srv.arena)
@@ -356,20 +411,40 @@ queue_take :: proc(srv: ^Server, cmd: ^Command) {
 	// Positions are in samples at the track's rate, which comes with its
 	// stream; stream_resolved scales this one to it.
 	RATE :: 44100
-	playback.start(e, cmd.index, i64(max(cmd.position, 0) * RATE), cmd.paused)
+	playback.start(e, cmd.index, i64(playback.clean_position(cmd.position) * RATE), cmd.paused)
 	if e.cur.serial != 0 && !e.cur.resolved {
 		e.cur.rate = RATE
 	}
 }
 
+// want is the engine asking for t's stream. Jobs for tracks skipped since
+// leave the queue first, so with the busy one it holds three at most.
 @(private)
 want :: proc(user: rawptr, e: ^playback.Engine, t: ^playback.Track) {
 	srv := (^Server)(user)
 	if e.fake {
 		return
 	}
-	if !jobs.push(&srv.resolves, Resolve_Job{serial = t.serial, track = t.track}) {
-		log.warnf("server: too many streams waiting, track %d not asked for", t.track)
+	wanted_set(srv)
+	jobs.remove_if(&srv.resolves, proc(job: ^Resolve_Job, data: rawptr) -> bool {
+		return playback.track_of((^playback.Engine)(data), job.serial) == nil
+	}, e)
+	// The current track's stream first, even when the next one's was asked
+	// for before it.
+	priority := u8(0 if t == &e.cur else 1)
+	if !jobs.push(&srv.resolves, Resolve_Job{serial = t.serial, track = t.track}, priority) {
+		log.errorf("server: no room to ask for track %d's stream", t.track)
+	}
+}
+
+// wanted_set tells the worker which tracks the engine has now.
+@(private)
+wanted_set :: proc(srv: ^Server) {
+	now := [2]u64{srv.engine.cur.serial, srv.engine.next.serial}
+	sync.guard(&srv.mutex)
+	if srv.wanted != now {
+		srv.wanted = now
+		sync.cond_broadcast(&srv.rewanted)
 	}
 }
 
@@ -380,50 +455,30 @@ title :: proc(user: rawptr, e: ^playback.Engine, i: int) -> string {
 }
 
 // resolve_main is the worker: it asks TIDAL for each stream the engine
-// wants. While TIDAL rate-limits the login it waits for the backoff to end
-// rather than failing every track in the queue.
+// wants. A failure that has nothing to do with the track, such as no network
+// or TIDAL rate-limiting the login, would fail every track in the queue, so
+// that stream is tried again for as long as the engine wants it.
 @(private)
 resolve_main :: proc(srv: ^Server) {
 	context.logger = srv.logger
 	for {
-		job, _, ok := jobs.pop_wait(&srv.resolves)
+		job, ticket, ok := jobs.pop_wait(&srv.resolves)
 		if !ok {
 			return
 		}
-		res := Resolve_Result{serial = job.serial}
-		if srv.opts.session == nil {
-			res.failed, res.kind = true, .Not_Logged_In
-			res.detail = playback.small("Not logged in")
+		if !is_wanted(srv, job.serial) {
+			jobs.done(&srv.resolves)
+			continue
 		}
-		for !res.failed {
-			res.arena = arena_new()
-			info, refused, err := tidal.resolve_stream_flac(srv.opts.session, job.track, vmem.arena_allocator(res.arena))
-			if refused != nil {
-				log.warnf("server: stream for track %d at HI_RES_LOSSLESS failed, asking for LOSSLESS: %s", job.track, tidal.error_summary(refused, context.temp_allocator))
+		res, again := resolve(srv, &job)
+		if again > 0 {
+			// Back in its place, behind the current track if this is the next.
+			if resolve_pause(srv, job.serial, again) {
+				job.tries += 1
 			}
-			e, failed := err.?
-			if failed && e.kind == .Backing_Off && !sync.atomic_load(&srv.stopping) {
-				arena_free(res.arena)
-				wait := max(tidal.backoff_remaining(srv.opts.session), 1)
-				log.warnf("server: TIDAL asked to slow down, waiting %.0f s", wait)
-				if jobs.sleep(&srv.resolves, time.Duration(wait * f64(time.Second))) {
-					jobs.done(&srv.resolves)
-					return
-				}
-				continue
-			}
-			if failed {
-				log.errorf("server: stream for track %d failed: %s", job.track, tidal.error_summary(err, context.temp_allocator))
-				res.failed = true
-				res.kind = e.kind
-				res.detail = playback.small(tidal.error_string(err, context.temp_allocator))
-				if e.kind == .Lossy_Stream {
-					res.codec = playback.small(tidal.error_detail(&e))
-				}
-			} else {
-				res.info = info
-			}
-			break
+			jobs.requeue(&srv.resolves, job, ticket)
+			free_all(context.temp_allocator)
+			continue
 		}
 		jobs.done(&srv.resolves)
 		if !jobs.push_wait(&srv.results, res) {
@@ -433,6 +488,71 @@ resolve_main :: proc(srv: ^Server) {
 		wake()
 		free_all(context.temp_allocator)
 	}
+}
+
+// resolve asks for job's stream once. again is how long to wait before the
+// next try, or 0 if res is the answer.
+@(private)
+resolve :: proc(srv: ^Server, job: ^Resolve_Job) -> (res: Resolve_Result, again: time.Duration) {
+	res.serial = job.serial
+	s := srv.opts.session
+	if s == nil {
+		res.failed, res.kind = true, .Not_Logged_In
+		res.detail = playback.small("Not logged in")
+		return res, 0
+	}
+	res.arena = arena_new()
+	info, refused, err := tidal.resolve_stream_flac(s, job.track, vmem.arena_allocator(res.arena))
+	if refused != nil {
+		log.warnf("server: stream for track %d at HI_RES_LOSSLESS failed, asking for LOSSLESS: %s", job.track, tidal.error_summary(refused, context.temp_allocator))
+	}
+	e, failed := err.?
+	if !failed {
+		res.info = info
+		return res, 0
+	}
+	// A server fault may be about this track alone, so it isn't retried here.
+	if e.kind != .Http && temporary(&e) {
+		arena_free(res.arena)
+		again = retry_wait(s, job.tries)
+		log.warnf("server: couldn't ask for track %d's stream, trying again in %.0f s: %s", job.track, time.duration_seconds(again), tidal.error_summary(err, context.temp_allocator))
+		return {}, again
+	}
+	log.errorf("server: stream for track %d failed: %s", job.track, tidal.error_summary(err, context.temp_allocator))
+	res.failed = true
+	res.kind = e.kind
+	res.detail = playback.small(tidal.error_string(err, context.temp_allocator))
+	if e.kind == .Lossy_Stream {
+		res.codec = playback.small(tidal.error_detail(&e))
+	}
+	return res, 0
+}
+
+@(private)
+is_wanted :: proc(srv: ^Server, serial: u64) -> bool {
+	sync.guard(&srv.mutex)
+	return srv.wanted[0] == serial || srv.wanted[1] == serial
+}
+
+// resolve_pause waits for d, or until the engine wants other tracks or
+// destroy. It says whether it waited for all of d.
+@(private)
+resolve_pause :: proc(srv: ^Server, serial: u64, d: time.Duration) -> bool {
+	deadline := time.tick_add(time.tick_now(), d)
+	sync.guard(&srv.mutex)
+	before := srv.wanted
+	for !sync.atomic_load(&srv.stopping) {
+		// serial may have gone while its request was under way.
+		if srv.wanted != before || (before[0] != serial && before[1] != serial) {
+			return false
+		}
+		left := time.tick_diff(time.tick_now(), deadline)
+		if left <= 0 {
+			return true
+		}
+		sync.cond_wait_with_timeout(&srv.rewanted, &srv.mutex, left)
+	}
+	return false
 }
 
 @(private)
@@ -451,75 +571,178 @@ accept_main :: proc(srv: ^Server) {
 			time.sleep(100 * time.Millisecond)
 			continue
 		}
-		// A client that stops reading mustn't hold up the others.
-		net.set_option(sock, .Send_Timeout, 2 * time.Second)
-		c := new(Client)
-		c^ = {srv = srv, socket = sock, peer = peer}
-		c.thread = thread.create_and_start_with_poly_data(c, read_main)
-		push(srv, {kind = .Joined, client = c})
+		push(srv, {kind = .Joined, socket = sock, peer = peer})
 	}
 }
 
 // MAX_LINE bounds a command, a Play with its whole queue included.
 MAX_LINE :: 16 << 20
 
-// read_main is a client's reader: each line it sends is a command.
+// read_main is a client's reader: each line it sends is a command, the
+// first one a hello.
 @(private)
 read_main :: proc(c: ^Client) {
 	context.logger = c.srv.logger
+	read_lines(c)
+	// Its writer may still have an error to send. Wait for that here, so
+	// that a client that doesn't take it holds up nobody else.
+	{
+		sync.guard(&c.mutex)
+		c.finishing = true
+		sync.cond_signal(&c.unsent)
+	}
+	thread.join(c.writer)
+	push(c.srv, {kind = .Gone, client = c})
+}
+
+// read_lines returns when the connection ends or has to be closed.
+@(private)
+read_lines :: proc(c: ^Client) {
 	buf := make([dynamic]u8)
 	defer delete(buf)
 	chunk: [16 << 10]u8
-	reading: for {
+	scanned := 0 // no line ends in buf before this
+	greeted := false
+	for {
 		n, err := net.recv_tcp(c.socket, chunk[:])
 		if err != nil || n == 0 {
-			break
+			return
 		}
 		append(&buf, ..chunk[:n])
 		start := 0
 		for {
-			nl, found := slice.linear_search(buf[start:], '\n')
-			if !found {
+			nl := bytes.index_byte(buf[scanned:], '\n')
+			end := scanned + nl if nl >= 0 else len(buf)
+			if end - start > MAX_LINE {
+				log.warn("server: a client sent a line too long, closing it")
+				send(c, error_line("That line is too long.", context.temp_allocator))
+				return
+			}
+			if nl < 0 {
 				break
 			}
-			line := string(buf[start:][:nl])
-			start += nl + 1
-			if strings.trim_space(line) == "" {
+			line := string(buf[start:end])
+			start = end + 1
+			scanned = start
+			if greeted && strings.trim_space(line) == "" {
 				continue
 			}
-			if cmd, ok := parse_command(line); ok {
+			cmd, problem := parse_command(line)
+			if problem == "" && !greeted && cmd.kind != .Hello {
+				arena_free(cmd.arena)
+				problem = HELLO_FIRST
+			}
+			if problem != "" {
+				log.warn("server: a client sent a line that isn't a command it can take")
+				send(c, error_line(problem, context.temp_allocator))
+				// Not one of ours: a browser on this machine sending an
+				// HTTP request with commands in its body, for one.
+				if !greeted {
+					return
+				}
+			} else {
+				greeted = true
 				cmd.client = c
 				push(c.srv, cmd)
-			} else {
-				log.warn("server: a client sent a line that isn't a command")
-				push(c.srv, {kind = .Unreadable, client = c})
 			}
 			free_all(context.temp_allocator)
 		}
 		remove_range(&buf, 0, start)
-		if len(buf) > MAX_LINE {
-			log.warn("server: a client sent a line too long, closing it")
-			break reading
+		scanned = len(buf)
+	}
+}
+
+// write_main is a client's writer. When the client doesn't take what it's
+// sent for 2 s the connection is shut down, and its reader then returns.
+@(private)
+write_main :: proc(c: ^Client) {
+	context.logger = c.srv.logger
+	out := make([dynamic]u8)
+	defer delete(out)
+	for {
+		clear(&out)
+		{
+			sync.guard(&c.mutex)
+			for len(c.lines) == 0 && len(c.status) == 0 {
+				if c.finishing {
+					return
+				}
+				sync.cond_wait(&c.unsent, &c.mutex)
+			}
+			append(&out, ..c.lines[:])
+			append(&out, ..c.status[:])
+			clear(&c.lines)
+			clear(&c.status)
+		}
+		if _, err := net.send_tcp(c.socket, out[:]); err != nil {
+			net.shutdown(c.socket, .Both)
+			return
 		}
 	}
-	push(c.srv, {kind = .Gone, client = c})
 }
 
-// send writes line to c. One that fails is shut down, and its reader then
-// says it's gone.
+// send leaves line for c's writer, after any others.
 @(private)
 send :: proc(c: ^Client, line: string) {
-	if _, err := net.send_tcp(c.socket, transmute([]u8)line); err != nil {
+	sync.guard(&c.mutex)
+	if len(c.lines) + len(line) > MAX_UNSENT {
 		net.shutdown(c.socket, .Both)
+		return
 	}
+	append(&c.lines, line)
+	sync.cond_signal(&c.unsent)
 }
 
+// send_status leaves a status for c's writer, in place of one it hasn't
+// sent yet.
+@(private)
+send_status :: proc(c: ^Client, line: string) {
+	sync.guard(&c.mutex)
+	clear(&c.status)
+	append(&c.status, line)
+	sync.cond_signal(&c.unsent)
+}
+
+// client_new takes over a connection and starts its threads. nil if they
+// don't start, with the connection closed.
+@(private)
+client_new :: proc(srv: ^Server, socket: net.TCP_Socket, peer: net.Endpoint) -> ^Client {
+	context.allocator = runtime.heap_allocator()
+	net.set_option(socket, .Send_Timeout, 2 * time.Second)
+	c := new(Client)
+	c.srv, c.socket, c.peer = srv, socket, peer
+	c.lines = make([dynamic]u8)
+	c.status = make([dynamic]u8)
+	send(c, hello_line(srv, context.temp_allocator))
+	c.writer = thread.create_and_start_with_poly_data(c, write_main)
+	if c.writer != nil {
+		c.reader = thread.create_and_start_with_poly_data(c, read_main)
+		if c.reader == nil {
+			sync.guard(&c.mutex)
+			c.finishing = true
+			sync.cond_signal(&c.unsent)
+		}
+	}
+	if c.reader == nil {
+		client_free(c)
+		return nil
+	}
+	return c
+}
+
+// client_free waits for c's threads, which are ending, and frees it.
 @(private)
 client_free :: proc(c: ^Client) {
-	thread.join(c.thread)
-	thread.destroy(c.thread)
+	if c.reader != nil {
+		thread.destroy(c.reader)
+	}
+	if c.writer != nil {
+		thread.destroy(c.writer)
+	}
 	net.close(c.socket)
-	free(c)
+	delete(c.lines)
+	delete(c.status)
+	free(c, runtime.heap_allocator())
 }
 
 arena_new :: proc() -> ^vmem.Arena {

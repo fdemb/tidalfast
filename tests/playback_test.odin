@@ -1,12 +1,14 @@
 package tidal_tests
 
 import "core:fmt"
+import "core:math"
 import "core:strings"
 import "core:testing"
 import "core:time"
 
 import "../src/audio"
 import "../src/playback"
+import "../src/tidal"
 
 // The engine on its own, as the server runs it: no app State, the queue
 // and the hooks are the test's.
@@ -101,6 +103,48 @@ engine_moves_on_gaplessly :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(h.wanted), 2)
 	testing.expect_value(t, h.wanted[1].item, 1)
 	testing.expect(t, playback.playing(e))
+}
+
+// A seek before the stream resolves lands on the same second once it does,
+// whatever the stream's rate.
+@(test)
+engine_seeks_while_resolving :: proc(t: ^testing.T) {
+	h: Host
+	e := engine_new(&h, 2, fake = false)
+	defer engine_free(e, &h)
+
+	playback.start(e, 0)
+	playback.seek(e, 30)
+	testing.expect_value(t, playback.position(e), 30)
+	info := tidal.Stream_Info{track_id = 100, url = "http://127.0.0.1:1/a.flac", sample_rate = 96000, bit_depth = 24}
+	playback.stream_resolved(e, e.cur.serial, &info)
+	testing.expect_value(t, e.cur.rate, 96000)
+	testing.expect_value(t, e.cur.at, 30 * 96000)
+}
+
+// Positions that make no sense neither trap nor overflow.
+@(test)
+engine_takes_any_position :: proc(t: ^testing.T) {
+	h: Host
+	e := engine_new(&h, 1, fake = false)
+	defer engine_free(e, &h)
+
+	nan := math.nan_f64()
+	inf := math.inf_f64(1)
+	MOST :: playback.MAX_POSITION
+	for c in ([][2]f64{{nan, 0}, {inf, MOST}, {-inf, 0}, {1e300, MOST}, {-1e300, 0}, {-1, 0}, {12.5, 12.5}}) {
+		playback.start(e, 0)
+		playback.seek(e, c[0])
+		testing.expectf(t, playback.position(e) == c[1], "a seek to %v goes to %v, not %v", c[0], c[1], playback.position(e))
+	}
+	// A saved position goes in as samples, and comes out at another rate.
+	playback.start(e, 0, max(i64))
+	e.cur.rate = 44100
+	info := tidal.Stream_Info{track_id = 100, url = "http://127.0.0.1:1/a.flac", sample_rate = 192000}
+	playback.stream_resolved(e, e.cur.serial, &info)
+	testing.expect(t, e.cur.at > 0, "the position didn't overflow")
+	playback.start(e, 0, min(i64))
+	testing.expect_value(t, e.cur.at, 0)
 }
 
 // A track that doesn't resolve is skipped with a message naming it. A

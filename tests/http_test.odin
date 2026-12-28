@@ -161,7 +161,6 @@ temp_base :: proc() -> string {
 	return strings.trim_suffix(base, "/")
 }
 
-@(private = "file")
 temp_dir :: proc(t: ^testing.T) -> string {
 	dir := fmt.tprintf("%s/tidalfast-test-%d", temp_base(), time.time_to_unix_nano(time.now()))
 	testing.expect_value(t, os.make_directory(dir), nil)

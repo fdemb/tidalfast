@@ -2,7 +2,14 @@ package server
 
 // The control protocol: one JSON object per line, over TCP, both ways.
 //
-// A client sends commands, each with a "cmd":
+// A client's first line is a hello with the protocol it speaks:
+//
+//     {"cmd":"hello","protocol":1}
+//
+// Any other first line, or a protocol the server doesn't speak, gets an
+// error and the connection is closed. A web page can make a browser send an
+// HTTP request to a server on this machine, with commands as its body, and
+// this keeps those out. Then come commands, each with a "cmd":
 //
 //     {"cmd":"play","index":0,"position":12.5,"paused":false,"items":[
 //         {"id":1001,"title":"…","artist":"…","album":"…","cover":"…","seconds":215,"album_id":7,"track_num":1}, …]}
@@ -13,12 +20,16 @@ package server
 //     {"cmd":"repeat","mode":"off" | "all" | "one"}
 //
 // play replaces the queue with items, the whole list as the client has it,
-// and plays from index. The server answers a connection with a hello,
+// and plays from index. index, position and paused may be left out for 0, 0
+// and false, and so may any field of an item but its id. An id of 0 is an
+// item that can't be played, and index can't name one. Positions and lengths
+// are in seconds, up to 7 days. The server sends a hello as soon as a client
+// connects,
 //
 //     {"type":"hello","protocol":1,"name":"Living room"}
 //
-// and then sends a status to that client, and to every client whenever it
-// changes:
+// and a status once the client has said hello, and then whenever it changes.
+// A client that's slow to read gets only the latest:
 //
 //     {"type":"status","state":"playing","advancing":true,"index":3,"count":120,
 //      "position":81.204,"duration":215,"volume":0.8,"shuffle":false,"repeat":"off",
@@ -30,16 +41,17 @@ package server
 // instead of asking; no status goes out only because time passed. track is
 // null when stopped. message says why the last track didn't play, or is "".
 //
-// A line the server can't read changes nothing, and the client that sent
-// it gets an error:
+// A line that isn't a command, or has a field missing, of the wrong type or
+// out of range, changes nothing, and the client that sent it gets an error
+// saying what was wrong:
 //
-//     {"type":"error","message":"That line isn't a command the server knows. …"}
+//     {"type":"error","message":"volume needs a value from 0 to 1."}
 //
 // Unknown fields are ignored, so later versions can add some.
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
-import "core:math"
 import vmem "core:mem/virtual"
 import "core:strings"
 
@@ -48,43 +60,32 @@ import "../playback"
 
 PROTOCOL :: 1
 
-// parse_command reads one line from a client. A Play's items go in an arena
-// of their own, which the command carries.
-parse_command :: proc(line: string) -> (cmd: Command, ok: bool) {
-	v, err := json.parse(line, .JSON, parse_integers = true, allocator = context.temp_allocator)
+HELLO_FIRST :: "The first line has to be a hello: {\"cmd\":\"hello\",\"protocol\":1}"
+
+// MAX_ID is the highest whole number up to which a float, as JSON's numbers
+// are read, holds every one.
+MAX_ID :: 1 << 53
+
+// parse_command reads one line from a client. problem says what's wrong with
+// it, in fixed text, or is "". A Play's items go in an arena of their own,
+// which the command carries.
+parse_command :: proc(line: string) -> (cmd: Command, problem: string) {
+	// Numbers come as floats: the parser cuts a whole number too big for an
+	// i64 down to some other one.
+	v, err := json.parse(line, .JSON, parse_integers = false, allocator = context.temp_allocator)
 	obj, is_obj := v.(json.Object)
 	if err != nil || !is_obj {
-		return {}, false
+		return {}, "That line isn't a command. Each command is one JSON object on one line."
 	}
-	switch str(obj, "cmd") {
+	name, _ := text(obj, "cmd")
+	switch name {
+	case "hello":
+		cmd.kind = .Hello
+		if p, ok := whole(obj, "protocol", MAX_ID); !ok || p != PROTOCOL {
+			return {}, "This server speaks protocol 1."
+		}
 	case "play":
-		items, is_array := obj["items"].(json.Array)
-		if !is_array {
-			return {}, false
-		}
-		cmd.kind = .Play
-		cmd.index = int(num(obj, "index"))
-		cmd.position = num(obj, "position")
-		cmd.paused = flag(obj, "paused")
-		cmd.arena = arena_new()
-		if cmd.arena == nil {
-			return {}, false
-		}
-		a := vmem.arena_allocator(cmd.arena)
-		cmd.items = make([]Item, len(items), a)
-		for value, i in items {
-			it, _ := value.(json.Object)
-			cmd.items[i] = {
-				id        = i64(num(it, "id")),
-				title     = strings.clone(str(it, "title"), a),
-				artist    = strings.clone(str(it, "artist"), a),
-				album     = strings.clone(str(it, "album"), a),
-				cover     = strings.clone(str(it, "cover"), a),
-				seconds   = int(num(it, "seconds")),
-				album_id  = i64(num(it, "album_id")),
-				track_num = int(num(it, "track_num")),
-			}
-		}
+		return parse_play(obj)
 	case "pause":
 		cmd.kind = .Pause
 	case "resume":
@@ -99,16 +100,29 @@ parse_command :: proc(line: string) -> (cmd: Command, ok: bool) {
 		cmd.kind = .Stop
 	case "seek":
 		cmd.kind = .Seek
-		cmd.position = num(obj, "position")
+		ok: bool
+		cmd.position, ok = number(obj, "position", playback.MAX_POSITION)
+		if !ok || "position" not_in obj {
+			return {}, "seek needs a position in seconds, up to 7 days."
+		}
 	case "volume":
 		cmd.kind = .Volume
-		cmd.volume = f32(num(obj, "value"))
+		value, ok := number(obj, "value", 1)
+		if !ok || "value" not_in obj {
+			return {}, "volume needs a value from 0 to 1."
+		}
+		cmd.volume = f32(value)
 	case "shuffle":
 		cmd.kind = .Shuffle
-		cmd.on = flag(obj, "on")
+		ok: bool
+		cmd.on, ok = flag(obj, "on")
+		if !ok || "on" not_in obj {
+			return {}, "shuffle needs on to be true or false."
+		}
 	case "repeat":
 		cmd.kind = .Repeat
-		switch str(obj, "mode") {
+		mode, _ := text(obj, "mode")
+		switch mode {
 		case "off":
 			cmd.repeat = .Off
 		case "all":
@@ -116,36 +130,116 @@ parse_command :: proc(line: string) -> (cmd: Command, ok: bool) {
 		case "one":
 			cmd.repeat = .One
 		case:
-			return {}, false
+			return {}, "repeat needs a mode: off, all or one."
 		}
 	case:
-		return {}, false
+		return {}, "The server doesn't know that command."
 	}
-	return cmd, true
+	return cmd, ""
 }
 
 @(private = "file")
-str :: proc(obj: json.Object, key: string) -> string {
-	s, _ := obj[key].(json.String)
-	return s
-}
-
-// num is a number field, 0 when missing or not a finite number.
-@(private = "file")
-num :: proc(obj: json.Object, key: string) -> f64 {
-	#partial switch n in obj[key] {
-	case json.Integer:
-		return f64(n)
-	case json.Float:
-		return n if !math.is_nan(n) && !math.is_inf(n) else 0
+parse_play :: proc(obj: json.Object) -> (cmd: Command, problem: string) {
+	items, is_array := obj["items"].(json.Array)
+	if !is_array || len(items) == 0 {
+		return {}, "play needs a list of items with at least one in it."
 	}
-	return 0
+	cmd.kind = .Play
+	index, index_ok := whole(obj, "index", i64(len(items) - 1))
+	if !index_ok {
+		return {}, "play's index has to be one of its items."
+	}
+	cmd.index = int(index)
+	ok: bool
+	if cmd.position, ok = number(obj, "position", playback.MAX_POSITION); !ok {
+		return {}, "play's position has to be in seconds, up to 7 days."
+	}
+	if cmd.paused, ok = flag(obj, "paused"); !ok {
+		return {}, "play's paused has to be true or false."
+	}
+	cmd.arena = arena_new()
+	if cmd.arena == nil {
+		return {}, "The server is out of memory."
+	}
+	a := vmem.arena_allocator(cmd.arena)
+	cmd.items = make([]Item, len(items), a)
+	for value, i in items {
+		if problem = parse_item(value, &cmd.items[i], a); problem != "" {
+			break
+		}
+	}
+	if problem == "" && cmd.items[cmd.index].id == 0 {
+		problem = "The item at play's index can't be played, since its id is 0."
+	}
+	if problem != "" {
+		arena_free(cmd.arena)
+		return {}, problem
+	}
+	return cmd, ""
 }
 
 @(private = "file")
-flag :: proc(obj: json.Object, key: string) -> bool {
-	b, _ := obj[key].(json.Boolean)
-	return b
+parse_item :: proc(value: json.Value, it: ^Item, a: runtime.Allocator) -> (problem: string) {
+	obj, is_obj := value.(json.Object)
+	if !is_obj {
+		return "Each of play's items has to be an object."
+	}
+	ok: bool
+	if it.id, ok = whole(obj, "id", MAX_ID); !ok || "id" not_in obj {
+		return "Each of play's items needs an id, a whole number from 0."
+	}
+	seconds, seconds_ok := whole(obj, "seconds", playback.MAX_POSITION)
+	album_id, album_ok := whole(obj, "album_id", MAX_ID)
+	track_num, num_ok := whole(obj, "track_num", i64(max(i32)))
+	if !seconds_ok || !album_ok || !num_ok {
+		return "An item's seconds, album_id and track_num have to be whole numbers from 0, and seconds up to 7 days."
+	}
+	it.seconds, it.album_id, it.track_num = int(seconds), album_id, int(track_num)
+	fields := [?]struct {
+		key: string,
+		to:  ^string,
+	}{{"title", &it.title}, {"artist", &it.artist}, {"album", &it.album}, {"cover", &it.cover}}
+	for f in fields {
+		s, text_ok := text(obj, f.key)
+		if !text_ok {
+			return "An item's title, artist, album and cover have to be text."
+		}
+		f.to^ = strings.clone(s, a)
+	}
+	return ""
+}
+
+// text, number, whole and flag read a field. One that's missing is "", 0 or
+// false. ok is false for one of the wrong type or outside 0 to most.
+
+@(private = "file")
+text :: proc(obj: json.Object, key: string) -> (s: string, ok: bool) {
+	v := obj[key] or_else json.String("")
+	return v.(json.String)
+}
+
+@(private = "file")
+number :: proc(obj: json.Object, key: string, most: f64) -> (n: f64, ok: bool) {
+	v := obj[key] or_else json.Float(0)
+	n = v.(json.Float) or_return
+	// NaN is neither.
+	if n >= 0 && n <= most {
+		return n, true
+	}
+	return 0, false
+}
+
+@(private = "file")
+whole :: proc(obj: json.Object, key: string, most: i64) -> (n: i64, ok: bool) {
+	f := number(obj, key, f64(most)) or_return
+	n = i64(f)
+	return n, f64(n) == f
+}
+
+@(private = "file")
+flag :: proc(obj: json.Object, key: string) -> (b: bool, ok: bool) {
+	v := obj[key] or_else json.Boolean(false)
+	return v.(json.Boolean)
 }
 
 hello_line :: proc(srv: ^Server, allocator := context.allocator) -> string {

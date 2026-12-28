@@ -189,38 +189,30 @@ login :: proc(a: ^Args) -> int {
 		redirect = tidal.default_read_line("Address: ", context.temp_allocator)
 	}
 	if err := tidal.login_pkce_complete(s, strings.trim_space(redirect)); err != nil {
-		fmt.eprintln("tidalfast-server: the login failed:", tidal.error_string(err, context.temp_allocator))
+		fmt.eprintln("tidalfast-server: the login failed:", server.login_error_text(err, context.temp_allocator))
 		return 1
 	}
-	if err := tidal.session_save_file(s, session_path(a)); err != nil {
-		fmt.eprintln("tidalfast-server: couldn't save the login:", tidal.error_string(err, context.temp_allocator))
+	if err := tidal.session_write_file(s, session_path(a)); err != nil {
+		fmt.eprintfln("tidalfast-server: couldn't write the login to %s (%s)", session_path(a), tidal.error_summary(err, context.temp_allocator))
 		return 1
 	}
 	fmt.printfln("Logged in. The login is in %s.", session_path(a))
 	return 0
 }
 
-// The running server, for the signal handler.
+// What the signal handler stops: the login while it loads, then the server.
+// All atomic.
+loading: ^server.Login
 running: ^server.Server
+stopped: bool
 
 on_signal :: proc "c" (sig: i32) {
-	if srv := (^server.Server)(sync.atomic_load(cast(^rawptr)&running)); srv != nil {
-		server.stop(srv)
+	sync.atomic_store(&stopped, true)
+	if l := sync.atomic_load(&loading); l != nil {
+		server.login_stop(l)
 	}
-}
-
-Saver :: struct {
-	mutex: sync.Mutex,
-	path:  string,
-}
-
-// save_login writes the tokens again after a refresh, since TIDAL may
-// rotate the refresh token.
-save_login :: proc(s: ^tidal.Session, data: rawptr) {
-	saver := (^Saver)(data)
-	sync.guard(&saver.mutex)
-	if err := tidal.session_save_file(s, saver.path); err != nil {
-		log.errorf("server: couldn't save the login: %s", tidal.error_summary(err, context.temp_allocator))
+	if srv := sync.atomic_load(&running); srv != nil {
+		server.stop(srv)
 	}
 }
 
@@ -238,38 +230,53 @@ serve :: proc(a: ^Args) -> int {
 		volume      = a.volume,
 		capture     = os.get_env("TIDALFAST_AUDIO_CAPTURE", context.temp_allocator),
 	}
-	saver := Saver {
+	libc.signal(libc.SIGINT, on_signal)
+	libc.signal(libc.SIGTERM, on_signal)
+	log.infof("server: tidalfast-server at commit %s", COMMIT)
+	saved := server.Login {
 		path = strings.clone(session_path(a)),
 	}
-	defer delete(saver.path)
+	defer delete(saved.path)
 	if !a.fake {
 		s, sok := open_session(a)
 		if !sok {
 			return 2
 		}
-		if err := tidal.session_load_file(s, saver.path); err != nil {
-			fmt.eprintln("tidalfast-server: not logged in. Run: tidalfast-server login")
-			tidal.session_destroy(s)
-			return 1
+		saved.session = s
+		sync.atomic_store(&loading, &saved)
+		if sync.atomic_load(&stopped) {
+			server.login_stop(&saved)
 		}
-		s.on_auth_change = save_login
-		s.on_auth_change_data = &saver
+		result, err := server.login_load(&saved)
+		sync.atomic_store(&loading, nil)
+		if result != .Ok {
+			#partial switch result {
+			case .Stopped:
+				log.info("server: stopped")
+			case .Not_Logged_In:
+				fmt.eprintfln("tidalfast-server: not logged in (%s). Run: tidalfast-server login", tidal.error_summary(err, context.temp_allocator))
+			case .Failed:
+				fmt.eprintfln("tidalfast-server: couldn't log in to TIDAL (%s)", tidal.error_summary(err, context.temp_allocator))
+			}
+			tidal.session_destroy(s)
+			return 0 if result == .Stopped else 1
+		}
 		opts.session = s
 	}
 	defer if opts.session != nil {
 		tidal.session_destroy(opts.session)
 	}
-	log.infof("server: tidalfast-server at commit %s", COMMIT)
 	srv, err := server.create(opts)
 	if err != nil {
 		fmt.eprintfln("tidalfast-server: can't listen on %s: %v", a.listen, err)
 		return 1
 	}
-	sync.atomic_store(cast(^rawptr)&running, srv)
-	libc.signal(libc.SIGINT, on_signal)
-	libc.signal(libc.SIGTERM, on_signal)
+	sync.atomic_store(&running, srv)
+	if sync.atomic_load(&stopped) {
+		server.stop(srv)
+	}
 	server.run(srv)
-	sync.atomic_store(cast(^rawptr)&running, nil)
+	sync.atomic_store(&running, nil)
 	server.destroy(srv)
 	log.info("server: stopped")
 	return 0
