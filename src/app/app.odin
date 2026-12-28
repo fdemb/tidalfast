@@ -50,6 +50,7 @@ State :: struct {
 	volume_save_at: f64,
 	playback:     Playback,
 	search:       Search,
+	palette:      Palette,
 	motion:       Motion,
 	pending:      Pending, // what the frame being built asked for, done after it
 	history:      History,

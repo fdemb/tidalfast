@@ -279,6 +279,7 @@ draw_library :: proc(s: ^State, w, h: f32) {
 	draw_playing_menu(s)
 	draw_drag_ghost(s)
 	library_shortcuts(s)
+	draw_palette(s, w, h)
 }
 
 VOLUME_STEP :: 0.1
@@ -301,7 +302,13 @@ library_shortcuts :: proc(s: ^State) {
 	}
 	// On the search page the field takes these itself (focus_shortcut).
 	for ui.take_key(.F, {ui.PRIMARY}) || ui.take_key(.L, {ui.PRIMARY}) {
+		if ui.menu_is_open(PALETTE) {
+			ui.close_menu()
+		}
 		pending_set(s, Search_Place{})
+	}
+	for ui.take_key(.K, {ui.PRIMARY}, repeats = false) {
+		palette_toggle(s)
 	}
 	if ui.text_focused() {
 		return
@@ -1673,7 +1680,7 @@ Pending :: union {
 	List_Place,
 	Home_Place,
 	Settings_Place,
-	Search_Place, // the search page, with the field focused
+	Search_Place, // the search page, with the field focused, or a search for its query
 	Search_Now,
 	Close_Search,
 	Play_Row,
@@ -1840,7 +1847,8 @@ apply_pending :: proc(s: ^State) -> bool {
 		history_visit(s, p)
 		place_go(s, p)
 	case Search_Place:
-		search_open(s)
+		q := p.query
+		search_open(s, small_str(&q))
 	case Search_Now:
 		q := p.query
 		search_now(s, small_str(&q))
@@ -1979,7 +1987,6 @@ history_visit :: proc(s: ^State, p: Place) {
 	h.count = h.at + 1
 }
 
-@(private = "file")
 same_place :: proc(a, b: Place) -> bool {
 	switch x in a {
 	case nil:

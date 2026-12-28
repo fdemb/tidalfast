@@ -166,8 +166,15 @@ search_page_showing :: proc(s: ^State) -> bool {
 
 // search_open shows the search page with the field focused, for
 // pending_apply. Text left in the field is searched for again, so its
-// results come back.
-search_open :: proc(s: ^State) {
+// results come back. With query it searches for that, and leaves the focus.
+search_open :: proc(s: ^State, query := "") {
+	if query != "" {
+		if !search_page_showing(s) {
+			history_visit(s, Search_Place{})
+		}
+		search_go(s, query, nil)
+		return
+	}
 	s.search.focus = true
 	if search_page_showing(s) {
 		return

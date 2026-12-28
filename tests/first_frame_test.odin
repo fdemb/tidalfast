@@ -89,6 +89,13 @@ first_frames_match_the_next :: proc(t: ^testing.T) {
 		library_frame(t, s, &f, key(.Left, {ui.PRIMARY}))
 		library_frame(t, s, &f)
 		expect_next_frame_same(t, s, &f, at, "back to Home")
+		settle_frames(t, s, &f)
+
+		library_frame(t, s, &f, press(s, "Home"))
+		library_frame(t, s, &f)
+		settle_frames(t, s, &f)
+		library_frame(t, s, &f, key(.K, {ui.PRIMARY}))
+		expect_next_frame_same(t, s, &f, at, "the palette")
 	}
 }
 

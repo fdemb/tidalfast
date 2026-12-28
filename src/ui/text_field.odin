@@ -39,7 +39,7 @@ Field_Layout :: struct {
 // text, for an icon the caller puts there. focus gives it the focus with
 // its text selected, as focus_text_field does, but before it's built, so
 // this frame already draws it focused.
-text_field :: proc(id: string, f: ^Text_Field, placeholder: string, width: Size, height: f32, inset: f32 = 0, focus := false) -> (sig: Field_Signal) {
+text_field :: proc(id: string, f: ^Text_Field, placeholder: string, width: Size, height: f32, inset: f32 = 0, focus := false, has_menu := true) -> (sig: Field_Signal) {
 	u := ctx
 	set_next_text_pad(FIELD_PAD)
 	b := box_make(id, {.Clickable, .Focusable, .Text_Input, .Draw_Background, .Draw_Border, .Clip}, width, px(height))
@@ -183,7 +183,7 @@ text_field :: proc(id: string, f: ^Text_Field, placeholder: string, width: Size,
 	accessible(b, .Text_Field, placeholder, shown)
 	field_draw(u, b, f, lay, placeholder, shown, focused, caret, height, inset)
 
-	if s.right_clicked && b.key != 0 {
+	if s.right_clicked && b.key != 0 && has_menu {
 		field_unmark(f)
 		u.field_menu = b.key
 		open_menu_at_click(FIELD_MENU)

@@ -98,6 +98,12 @@ Besides the track rows, a right click opens a menu on (`src/app/menus.odin`):
 
 The page under a menu can change while it's open, so `Item_Menu` keeps copies of the names and ids its items need.
 
+### The command palette
+
+Cmd-K (Control-K on Linux and Windows) opens and closes the palette (`palette.odin`) over any page. It's a `ui.menu` with a text field in it, which keeps the focus while Up, Down and a moving mouse pick a line. Return or a click runs it, and Escape or a click outside closes it. With nothing typed it lists up to three places visited lately, the pages and the player's actions. Typing also looks through the sidebar's playlists and the rest of the history. Case and accents don't count, so "joga" finds "Jóga". An entry has other words that find it too, so "preferences" finds Settings. There are at most eight lines and no scrolling, and the last one searches TIDAL for the text.
+
+To add an action, give it a `Palette_Command`, a line in `add_commands` and a case in `palette_run`.
+
 ### Shortcuts
 
 `library_shortcuts` runs at the end of `draw_library`, so a view that takes a key first keeps it, as the track table does with the arrows. Space plays and pauses, Cmd-Right and Cmd-Left go to the next and previous track, and Cmd-Up and Cmd-Down change the volume by 10%. They are Ctrl on Linux. A held Space doesn't repeat. None of them work while a text field has the focus, and the login screen has none. The Back and Forward buttons on a mouse do what Back and Forward in the main view do, with a text field focused too. The UI doesn't press, focus or drag anything with those two buttons; it keeps their presses for `ui.take_button`, and with a menu open they only close it.

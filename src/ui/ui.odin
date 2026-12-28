@@ -740,6 +740,9 @@ process_events :: proc(u: ^State, events: []platform.Event, text_bytes: []u8) {
 // away from a still one.
 @(private)
 menu_hover :: proc(u: ^State, hot: Key) {
+	if focus_takes_text(u) {
+		return // a menu with a text field keeps the focus there
+	}
 	item := Key(0)
 	if h, at := find_hit(u, hot); at >= 0 && h.in_menu {
 		item = h.key if .Focusable in h.flags else h.focus_parent
@@ -1683,6 +1686,23 @@ take_key :: proc(code: platform.Key, modifiers: platform.Modifiers = {}, repeats
 		}
 	}
 	return false
+}
+
+// take_field_key is take_key for a key the focused text field would use
+// itself, such as Up and Down, which it then doesn't get. Call it before
+// the field is built.
+take_field_key :: proc(code: platform.Key, modifiers: platform.Modifiers = {}) -> bool {
+	u := ctx
+	if !take_key(code, modifiers) {
+		return false
+	}
+	for &e in u.edits[:u.edit_count] {
+		if e.op == .Key && e.key.code == code && e.key.modifiers == modifiers && e.target != 0 {
+			e.target = 0
+			break
+		}
+	}
+	return true
 }
 
 // take_button reports whether Back or Forward on the mouse went down this
