@@ -4,28 +4,21 @@ package app
 // the workers, handing tracks to src/audio, media commands, and Now Playing.
 //
 // Double-clicking a row snapshots the open list into the queue and plays
-// from that row. Each track gets a serial. Its stream is resolved by a
-// Stream job; the result goes to audio.play, or to audio.set_next when the
-// player asks for the following track ahead of time, which is how gapless
-// works. The player's status says which serial is audible, and when that is
-// the next track's, the queue moves on.
+// from that row. src/playback runs the queue: it asks for each track's
+// stream through playback_want, which pushes a Stream job, and takes the
+// result from stream_result.
 //
 // The queue and where it was are kept on disk with the account's lists,
 // so the next start shows the same track, paused at the same place
 // (queue_save, playback_restore).
 //
-// With TIDALFAST_FAKE the fake rows play sine tones, 30 s each, so the
-// player bar, queue and gapless switching work without an account.
-//
-// A PKCE login asks for HI_RES_LOSSLESS; a device-code login can only get
-// LOSSLESS. Either may come back as DASH (see tidal.resolve_stream).
+// With TIDALFAST_FAKE the fake rows play sine tones, so the player bar,
+// queue and gapless switching work without an account.
 
 import "base:intrinsics"
 import "base:runtime"
 import "core:c/libc"
-import "core:fmt"
 import "core:log"
-import "core:math"
 import "core:math/rand"
 import "core:mem"
 import vmem "core:mem/virtual"
@@ -37,10 +30,11 @@ import "core:strings"
 import "../audio"
 import "../cover"
 import "../platform"
-import "../tidal"
+import "../playback"
 
 ARTWORK_SIZE :: 640
-FAKE_TONE_SECONDS :: 30
+FAKE_TONE_SECONDS :: playback.FAKE_TONE_SECONDS
+lossy_message :: playback.lossy_message
 
 Queue_Item :: struct {
 	title, artist, album, cover: string,
@@ -50,23 +44,6 @@ Queue_Item :: struct {
 	row:                         int, // with the fake data, its row in State.rows
 }
 
-// Track_Source is a queue entry the player knows or is about to.
-Track_Source :: struct {
-	serial:    u64, // 0 for none
-	queue:     u32, // the queue it's from, see Playback.queue_gen
-	item:      int,
-	track:     i64, // its TIDAL track id, or the fake id
-	resolved:  bool, // url and gain are set
-	url:       string, // heap; for DASH the initialization segment
-	segments:  []audio.Segment, // DASH; heap, urls too
-	timescale: i64, // DASH: units of the segments' starts per second
-	dash_end:  i64, // DASH: where the last segment ends, in those units
-	gain:      f32,
-	rate:      int,
-	at:        i64, // where to start, in samples, once resolved
-	retried:   bool, // re-resolved once after the stream URL stopped working
-}
-
 Artwork :: struct {
 	pixels: []u8, // stb_image's; freed once set_now_playing takes a copy
 	w, h:   int,
@@ -74,8 +51,10 @@ Artwork :: struct {
 	sent:   bool, // already handed to set_now_playing for this serial
 }
 
+// Playback is the queue's engine and what the app keeps beside it: the
+// queue's strings, the artwork, and what was last saved and shown.
 Playback :: struct {
-	player:          ^audio.Player,
+	using engine:    playback.Engine,
 	set_now_playing: proc "c" (info: ^platform.Now_Playing), // the shell's
 	capture:         Small, // TIDALFAST_AUDIO_CAPTURE
 	window:          int, // TIDALFAST_AUDIO_WINDOW_KB, in bytes
@@ -84,37 +63,16 @@ Playback :: struct {
 	// The queue: a snapshot of a list, strings in arena.
 	arena:           vmem.Arena,
 	has_arena:       bool,
-	items:           []Queue_Item,
-	entries:         []audio.Queue_Entry,
-	order:           []int, // the items in play order, see queue_reorder
+	items:           []Queue_Item, // beside the engine's entries
 	capacity:        int, // items, entries and order have room for this many
 	loaded:          int, // rows loaded when the snapshot was taken
 	moved:           u32, // the list's moved then
 	list_key:        u64, // list_key of the list the queue came from
 	origin:          List_Place, // that list, empty after a restart, see queue_place
-	queue_gen:       u32, // goes up each time a new list replaces the queue
-	fake:            bool,
-
-	index:           int, // current item, -1 for none
-	serial:          u64, // the last one given out
-	cur:             Track_Source,
-	next:            Track_Source,
-	// The next track whose stream failed to resolve, by queue, item and
-	// track id. It isn't asked for again until it's current or the queue
-	// changes; serial is 0 for none.
-	next_failed:     Track_Source,
-	paused:          bool,
-	status:          audio.Status,
 	output_seen:     audio.Device_Info, // the last open output, kept while the device reopens; reset when the output setting changes
-	seek_id:         u32, // waiting for this seek to show up in status
-	seek_serial:     u64, // the source it's for; it's dropped once that isn't current
-	seek_sample:     i64,
-	seek_seconds:    f64,
 	dragging:        bool, // the progress bar is held: show the drag position
 	drag_seconds:    f64,
 	volume_sent:     f32,
-	message:         Small,
-	error_seen:      u64,
 
 	art:             Artwork, // the current track's, for Now Playing
 	next_art:        Artwork, // the next track's, fetched with its stream
@@ -178,8 +136,7 @@ playback_shutdown :: proc(s: ^State) {
 		none: platform.Now_Playing
 		pb.set_now_playing(&none)
 	}
-	source_clear(&pb.cur)
-	source_clear(&pb.next)
+	playback.release(&pb.engine)
 	if pb.has_arena {
 		vmem.arena_destroy(&pb.arena)
 		pb.has_arena = false
@@ -188,50 +145,57 @@ playback_shutdown :: proc(s: ^State) {
 	artwork_free(&pb.next_art)
 }
 
+// engine is the queue's engine, its hooks pointing at s and its shuffle
+// and repeat the settings'. Every call into src/playback goes through it,
+// since the tests make a State without playback_start.
+@(private = "file")
+engine :: proc(s: ^State) -> ^playback.Engine {
+	e := &s.playback.engine
+	e.hooks = {user = s, want = playback_want, title = playback_title}
+	e.shuffle = s.settings.shuffle
+	e.repeat = s.settings.repeat
+	return e
+}
+
+// playback_want asks for t's stream and its cover for Now Playing.
+@(private = "file")
+playback_want :: proc(user: rawptr, e: ^playback.Engine, t: ^playback.Track) {
+	s := (^State)(user)
+	if !e.fake {
+		push_job(&s.data, {payload = Stream_Job{track = e.entries[t.item].id, serial = t.serial}})
+	}
+	request_artwork(s, t)
+}
+
+@(private = "file")
+playback_title :: proc(user: rawptr, e: ^playback.Engine, i: int) -> string {
+	s := (^State)(user)
+	return s.playback.items[i].title
+}
+
 @(private = "file")
 artwork_free :: proc(a: ^Artwork) {
 	cover.free_pixels(a.pixels)
 	a^ = {}
 }
 
+// artwork_follow keeps the artwork with the engine's tracks: the next
+// track's moves over when it becomes current, and any for a track no
+// longer wanted is freed.
 @(private = "file")
-source_clear :: proc(t: ^Track_Source) {
-	source_forget_url(t)
-	t^ = {}
-}
-
-// source_forget_url frees the track's URLs.
-@(private = "file")
-source_forget_url :: proc(t: ^Track_Source) {
-	heap := runtime.heap_allocator()
-	delete(t.url, heap)
-	for seg in t.segments {
-		delete(seg.url, heap)
+artwork_follow :: proc(s: ^State) {
+	pb := &s.playback
+	if pb.art.serial != pb.cur.serial && pb.next_art.serial == pb.cur.serial && pb.cur.serial != 0 {
+		artwork_free(&pb.art)
+		pb.art = pb.next_art
+		pb.next_art = {}
 	}
-	delete(t.segments, heap)
-	t.url, t.segments = "", nil
-}
-
-@(private = "file")
-source_of :: proc(pb: ^Playback, t: ^Track_Source) -> audio.Source {
-	if pb.fake {
-		hz := 220 * math.pow(2, f32(t.item % 24) / 12)
-		return {kind = .Tone, serial = t.serial, gain = 1, seconds = FAKE_TONE_SECONDS, tone_hz = hz}
+	if pb.art.serial != 0 && pb.art.serial != pb.cur.serial {
+		artwork_free(&pb.art)
 	}
-	src := audio.Source {
-		kind    = .Flac,
-		serial  = t.serial,
-		url     = t.url,
-		gain    = t.gain,
-		seconds = f64(pb.items[t.item].seconds),
+	if pb.next_art.serial != 0 && pb.next_art.serial != pb.next.serial {
+		artwork_free(&pb.next_art)
 	}
-	if len(t.segments) > 0 {
-		src.kind = .Dash
-		src.segments = t.segments
-		src.timescale = t.timescale
-		src.dash_end = t.dash_end
-	}
-	return src
 }
 
 // queue_snapshot copies v, the open list or the one the queue follows,
@@ -321,14 +285,6 @@ queue_reset :: proc(pb: ^Playback, n: int) -> runtime.Allocator {
 	return a
 }
 
-// queue_reorder puts the queue in list order, or with shuffle on, the
-// items in head and then the rest shuffled.
-@(private = "file")
-queue_reorder :: proc(s: ^State, head: []int) {
-	shuffle := s.settings.shuffle
-	audio.queue_order(s.playback.order, head if shuffle else nil, shuffle)
-}
-
 // queue_fill makes queue item i row, its strings copied with a.
 @(private = "file")
 queue_fill :: proc(pb: ^Playback, i: int, row: ^Row, a: runtime.Allocator) {
@@ -341,7 +297,7 @@ queue_fill :: proc(pb: ^Playback, i: int, row: ^Row, a: runtime.Allocator) {
 		album_id = row.album_id,
 		artists  = slice.clone(row.artists, a),
 	}
-	pb.entries[i] = {id = row.id, album_id = row.album_id, track_num = row.track}
+	pb.entries[i] = {id = row.id, album_id = row.album_id, track_num = row.track, seconds = row.seconds}
 }
 
 // playback_play_row plays row i of the open list, with the rest of the
@@ -354,36 +310,30 @@ playback_play_row :: proc(s: ^State, i: int) {
 	queue_snapshot(s, &s.data.view)
 	s.playback.list_key = list_key(s)
 	s.playback.origin = queue_origin(s, i)
-	queue_reorder(s, {i})
-	s.playback.queue_gen += 1
-	start_item(s, i)
+	e := engine(s)
+	playback.reorder(e, {i})
+	e.queue_gen += 1
+	playback.start(e, i)
 }
 
 // playback_stop stops the player and forgets the queue and Now Playing,
 // as at start. The player and its settings stay.
 playback_stop :: proc(s: ^State) {
 	pb := &s.playback
-	if pb.player != nil {
-		audio.stop(pb.player)
-	}
-	source_clear(&pb.cur)
-	source_clear(&pb.next)
+	playback.reset(engine(s))
 	artwork_free(&pb.art)
 	artwork_free(&pb.next_art)
 	if pb.has_arena {
 		vmem.arena_destroy(&pb.arena)
 	}
 	pb^ = {
-		player          = pb.player,
+		engine          = pb.engine,
 		set_now_playing = pb.set_now_playing,
 		capture         = pb.capture,
 		window          = pb.window,
 		null_output     = pb.null_output,
 		volume_sent     = pb.volume_sent,
-		serial          = pb.serial,
-		queue_gen       = pb.queue_gen,
 		save_key        = pb.save_key,
-		index           = -1,
 	}
 	if pb.set_now_playing != nil {
 		none: platform.Now_Playing
@@ -392,71 +342,8 @@ playback_stop :: proc(s: ^State) {
 	s.library.playing = -1
 }
 
-// start_item makes queue item i the current track, from sample at, and
-// plays it unless paused is set.
 @(private = "file")
-start_item :: proc(s: ^State, i: int, at: i64 = 0, paused := false) {
-	pb := &s.playback
-	if i < 0 || i >= len(pb.entries) || pb.entries[i].id == 0 {
-		return
-	}
-	pb.index = i
-	pb.paused = paused
-	pb.seek_id = 0
-	pb.message = {}
-	if next_failed(pb, i) {
-		pb.next_failed = {}
-	}
-	// The preloaded next track: the player keeps its bytes.
-	if pb.next.serial != 0 && pb.next.queue == pb.queue_gen && pb.next.item == i && pb.next.track == pb.entries[i].id {
-		source_clear(&pb.cur)
-		pb.cur = pb.next
-		pb.next = {}
-		pb.cur.at = at
-		if pb.cur.resolved {
-			audio.play(pb.player, source_of(pb, &pb.cur), at, paused)
-		}
-		artwork_free(&pb.art)
-		pb.art = pb.next_art
-		pb.next_art = {}
-		if pb.art.serial != pb.cur.serial {
-			request_artwork(s, &pb.cur)
-		}
-		return
-	}
-	source_clear(&pb.cur)
-	source_clear(&pb.next)
-	artwork_free(&pb.next_art)
-	pb.serial += 1
-	pb.cur = {serial = pb.serial, queue = pb.queue_gen, item = i, track = pb.entries[i].id, at = at}
-	// Silence until the stream resolves, rather than more of the old track.
-	if !pb.fake {
-		audio.play(pb.player, {serial = pb.cur.serial}, at, paused)
-	}
-	resolve(s, &pb.cur)
-}
-
-// resolve asks for t's stream, or makes it a tone in the fake data.
-@(private = "file")
-resolve :: proc(s: ^State, t: ^Track_Source) {
-	pb := &s.playback
-	if pb.fake {
-		t.resolved = true
-		t.rate = 44100
-		if t == &pb.cur {
-			audio.play(pb.player, source_of(pb, t), t.at, pb.paused)
-		} else {
-			audio.set_next(pb.player, source_of(pb, t))
-		}
-		request_artwork(s, t)
-		return
-	}
-	push_job(&s.data, {payload = Stream_Job{track = pb.entries[t.item].id, serial = t.serial}})
-	request_artwork(s, t)
-}
-
-@(private = "file")
-request_artwork :: proc(s: ^State, t: ^Track_Source) {
+request_artwork :: proc(s: ^State, t: ^playback.Track) {
 	pb := &s.playback
 	if pb.fake {
 		fake_artwork(pb, t)
@@ -472,7 +359,7 @@ request_artwork :: proc(s: ^State, t: ^Track_Source) {
 // fake_artwork gives a fake track a small cover of its own colour, so Now
 // Playing shows one without a server.
 @(private = "file")
-fake_artwork :: proc(pb: ^Playback, t: ^Track_Source) {
+fake_artwork :: proc(pb: ^Playback, t: ^playback.Track) {
 	SIDE :: 64
 	pixels := ([^]u8)(libc.malloc(SIDE * SIDE * 4)) // freed as stb_image's are
 	if pixels == nil {
@@ -514,151 +401,38 @@ artwork_result :: proc(s: ^State, res: ^Result, job: Artwork_Job) {
 
 // stream_result takes a Stream job's result.
 stream_result :: proc(s: ^State, res: ^Result, job: Stream_Job) {
-	pb := &s.playback
-	t: ^Track_Source
-	switch job.serial {
-	case pb.cur.serial:
-		t = &pb.cur
-	case pb.next.serial:
-		t = &pb.next
-	case:
-		return // for a track no longer wanted
-	}
-	if _, failed := res.err.?; failed {
-		title := pb.items[t.item].title
-		if t == &pb.next {
-			// Try it again when it's current, and say so then. Until then
-			// the player's want_next stays up, and it isn't asked for again.
-			pb.next_failed = {serial = pb.next.serial, queue = pb.next.queue, item = pb.next.item, track = pb.next.track}
-			source_clear(&pb.next)
-			return
-		}
-		if e, _ := res.err.?; e == .Lossy_Stream {
-			// Every track comes like this for this login, so skipping on
-			// would only fail through the queue.
-			stream, _ := res.payload.(Stream_Result)
-			pb.message = small(lossy_message(small_str(&stream.codec)))
-			stop_current(pb)
-			return
-		}
-		pb.message = small(fmt.tprintf("Couldn't play %s: %s", title, small_str(&res.message)))
-		skip_failed(s)
-		return
-	}
+	e := engine(s)
 	stream, _ := res.payload.(Stream_Result)
-	info := stream.info
-	mode := audio.queue_gain_mode(pb.entries, pb.order, t.item)
-	rg := audio.Replay_Gain{info.track_gain, info.track_peak, info.album_gain, info.album_peak}
-	heap := runtime.heap_allocator()
-	source_forget_url(t)
-	t.url = strings.clone(info.url, heap)
-	if info.dash {
-		t.segments = make([]audio.Segment, len(info.segments), heap)
-		for seg, i in info.segments {
-			t.segments[i] = {strings.clone(seg.url, heap), seg.start}
-		}
-		last := info.segments[len(info.segments) - 1]
-		t.timescale = i64(info.timescale)
-		t.dash_end = last.start + last.length
-	}
-	t.gain = audio.replay_gain_linear(rg, mode)
-	// A restored position is in the rate it was saved at.
-	if t.rate > 0 && info.sample_rate > 0 && t.rate != info.sample_rate {
-		t.at = t.at * i64(info.sample_rate) / i64(t.rate)
-	}
-	t.rate = info.sample_rate
-	t.resolved = true
-	log.infof("app: track %d resolved: %s %s%s, %d-bit %d Hz, %s gain %.2f dB -> x%.3f", info.track_id, tidal.quality_name(info.quality), tidal.codec_name(info.codec), fmt.tprintf(" in DASH, %d segments", len(info.segments)) if info.dash else "", info.bit_depth, info.sample_rate, mode, 20 * math.log10(f64(t.gain)), t.gain)
-	if t == &pb.cur {
-		audio.play(pb.player, source_of(pb, t), t.at, pb.paused)
-	} else {
-		audio.set_next(pb.player, source_of(pb, t))
-	}
-}
-
-// lossy_message is the player bar's line when TIDAL sent a lossy stream
-// in place of FLAC.
-lossy_message :: proc(codec: string) -> string {
-	if codec == "" || strings.has_prefix(codec, "MP4A") || strings.has_prefix(codec, "AAC") {
-		return "TIDAL sent AAC for this login. Log in with TIDAL again for lossless."
-	}
-	return fmt.tprintf("TIDAL sent %s for this login, which TIDALfast doesn't play. Log in with TIDAL again for lossless.", codec)
-}
-
-// skip_failed moves past a track that can't play.
-@(private = "file")
-skip_failed :: proc(s: ^State) {
-	pb := &s.playback
-	// Not round again on repeat: a queue where nothing plays would go on
-	// asking for streams.
-	n := audio.queue_next(pb.entries, pb.order, pb.index)
-	if n < 0 {
-		stop_current(pb)
+	if err, failed := res.err.?; failed {
+		playback.stream_failed(e, job.serial, err, small_str(&res.message), small_str(&stream.codec))
 		return
 	}
-	msg := pb.message
-	start_item(s, n, paused = pb.paused)
-	pb.message = msg
-}
-
-// stop_current drops the current track after a failure that ends playback.
-// The player was playing its placeholder's silence, so it stops too.
-@(private = "file")
-stop_current :: proc(pb: ^Playback) {
-	source_clear(&pb.cur)
-	pb.paused = true
-	audio.stop(pb.player)
+	playback.stream_resolved(e, job.serial, &stream.info)
 }
 
 playback_next :: proc(s: ^State) {
-	pb := &s.playback
-	if n := audio.queue_after(pb.entries, pb.order, pb.index, s.settings.repeat, user = true); n >= 0 {
-		start_item(s, n)
-	}
+	playback.next(engine(s))
 }
 
 playback_previous :: proc(s: ^State) {
-	pb := &s.playback
-	if pb.index < 0 {
-		return
-	}
-	i := audio.queue_previous_action(pb.entries, pb.order, pb.index, playback_position(s))
-	if i == pb.index {
-		playback_seek(s, 0)
-	} else {
-		start_item(s, i)
-	}
+	playback.previous(engine(s))
 }
 
 // playback_set_shuffle turns shuffle on or off. Turning it on shuffles
 // what's after the current track; off goes back to list order from it.
 playback_set_shuffle :: proc(s: ^State, on: bool) {
-	pb := &s.playback
 	s.settings.shuffle = on
 	settings_queue(&s.data, settings_to_save(s))
-	if pb.index >= 0 {
-		queue_reorder(s, {pb.index})
-		next_drop(pb)
+	if e := engine(s); e.index >= 0 {
+		playback.reorder(e, {e.index})
+		playback.drop_next(e)
 	}
 }
 
 playback_set_repeat :: proc(s: ^State, repeat: audio.Repeat) {
-	pb := &s.playback
 	s.settings.repeat = repeat
 	settings_queue(&s.data, settings_to_save(s))
-	next_drop(pb)
-}
-
-// next_drop forgets the preloaded next track after what comes next has
-// changed. The player then asks for the next one again.
-@(private = "file")
-next_drop :: proc(pb: ^Playback) {
-	if pb.next.serial == 0 || pb.status.serial == pb.next.serial {
-		return
-	}
-	source_clear(&pb.next)
-	artwork_free(&pb.next_art)
-	audio.set_next(pb.player, {})
+	playback.drop_next(engine(s))
 }
 
 // playback_toggle plays when nothing plays (idle, paused or at the end of
@@ -677,46 +451,11 @@ playback_set_paused :: proc(s: ^State, paused: bool) {
 		playback_play_row(s, sel if sel >= 0 else 0)
 		return
 	}
-	if !paused && pb.status.state == .Ended && pb.status.serial == pb.cur.serial {
-		if first := audio.queue_next(pb.entries, pb.order, -1); first >= 0 {
-			start_item(s, first)
-		}
-		return
-	}
-	if pb.index < 0 {
-		return
-	}
-	pb.paused = paused
-	audio.set_paused(pb.player, paused)
+	playback.set_paused(engine(s), paused)
 }
 
 playback_seek :: proc(s: ^State, seconds: f64) {
-	pb := &s.playback
-	if pb.cur.serial == 0 {
-		return
-	}
-	at := max(seconds, 0)
-	rate := pb.cur.rate if pb.cur.rate > 0 else 44100
-	if pb.status.serial == pb.cur.serial && pb.status.rate > 0 {
-		rate = pb.status.rate
-	}
-	sample := i64(at * f64(rate))
-	if !pb.cur.resolved {
-		pb.cur.at = sample
-		// The silent placeholder holds the position status reports.
-		if !pb.fake {
-			audio.play(pb.player, {serial = pb.cur.serial}, sample, pb.paused)
-		}
-		return
-	}
-	if pb.status.state == .Ended && pb.status.serial == pb.cur.serial {
-		audio.play(pb.player, source_of(pb, &pb.cur), sample, pb.paused)
-		return
-	}
-	pb.seek_id = audio.seek(pb.player, pb.cur.serial, sample)
-	pb.seek_serial = pb.cur.serial
-	pb.seek_sample = sample
-	pb.seek_seconds = at
+	playback.seek(engine(s), seconds)
 }
 
 Volume_Change :: enum {Drag, Scroll, Commit}
@@ -747,33 +486,23 @@ playback_set_volume :: proc(s: ^State, v: f32, change := Volume_Change.Commit) {
 }
 
 // playback_position is the current track's position in seconds, as the
-// player bar shows it: a pending seek or drag shows its target at once.
+// player bar shows it: a drag or a pending seek shows its target at once.
 playback_position :: proc(s: ^State) -> f64 {
-	pb := &s.playback
-	switch {
-	case pb.dragging:
-		return pb.drag_seconds
-	case pb.seek_id != 0 && pb.seek_serial == pb.cur.serial:
-		return pb.seek_seconds
-	case pb.status.serial == pb.cur.serial && (pb.status.rate > 0 || pb.cur.rate > 0):
-		// The player learns the rate from the file a moment after the first
-		// samples are in; until then TIDAL's is as good.
-		return f64(pb.status.sample) / f64(pb.status.rate if pb.status.rate > 0 else pb.cur.rate)
-	case pb.cur.rate > 0:
-		return f64(pb.cur.at) / f64(pb.cur.rate)
+	if s.playback.dragging {
+		return s.playback.drag_seconds
 	}
-	return 0
+	return playback.position(&s.playback.engine)
 }
 
 // playback_duration is the current track's length in seconds: the file's
 // once the player knows it, else what TIDAL said.
 playback_duration :: proc(s: ^State) -> f64 {
 	pb := &s.playback
-	if pb.status.serial == pb.cur.serial && pb.status.rate > 0 && pb.status.total > 0 {
-		return f64(pb.status.total) / f64(pb.status.rate)
+	if d := playback.file_duration(&pb.engine); d > 0 {
+		return d
 	}
-	if pb.index >= 0 {
-		return FAKE_TONE_SECONDS if pb.fake else f64(pb.items[pb.index].seconds)
+	if item := playback_item(s); item != nil {
+		return FAKE_TONE_SECONDS if pb.fake else f64(item.seconds)
 	}
 	return 0
 }
@@ -787,9 +516,7 @@ playback_item :: proc(s: ^State) -> ^Queue_Item {
 }
 
 playback_playing :: proc(s: ^State) -> bool {
-	pb := &s.playback
-	ended := pb.status.state == .Ended && pb.status.serial == pb.cur.serial
-	return pb.index >= 0 && !pb.paused && !ended
+	return playback.playing(&s.playback.engine)
 }
 
 // playback_media runs the media commands among events.
@@ -817,68 +544,20 @@ playback_media :: proc(s: ^State, events: []platform.Event) {
 }
 
 // playback_observe takes in the player's status: it keeps the device
-// change on disk, settles seeks, and moves the queue on.
+// change on disk, and the engine settles seeks and moves the queue on.
 playback_observe :: proc(s: ^State, status: audio.Status) {
 	pb := &s.playback
-	pb.status = status
-	st := &pb.status
-	if st.device.rate > 0 {
-		pb.output_seen = st.device
+	if status.device.rate > 0 {
+		pb.output_seen = status.device
 	}
 	// Keep what bit-perfect output changed on the device on disk while it
 	// lasts, so a start after a crash can put it back.
-	if st.change != s.settings.device {
-		s.settings.device = st.change
+	if status.change != s.settings.device {
+		s.settings.device = status.change
 		settings_queue(&s.data, settings_to_save(s))
 	}
-	if pb.seek_id != 0 && (pb.seek_serial != pb.cur.serial || (st.serial == pb.cur.serial && st.seek_id >= pb.seek_id)) {
-		pb.seek_id = 0
-	}
-
-	// The player went on to the preloaded track.
-	if pb.next.serial != 0 && st.serial == pb.next.serial {
-		source_clear(&pb.cur)
-		pb.cur = pb.next
-		pb.next = {}
-		pb.index = pb.cur.item
-		pb.seek_id = 0
-		artwork_free(&pb.art)
-		pb.art = pb.next_art
-		pb.next_art = {}
-		if pb.art.serial != pb.cur.serial {
-			request_artwork(s, &pb.cur)
-		}
-	}
-	// It wants the track after the current one.
-	if st.want_next && pb.next.serial == 0 && st.serial == pb.cur.serial {
-		if n := audio.queue_after(pb.entries, pb.order, pb.index, s.settings.repeat, user = false); n >= 0 && !next_failed(pb, n) {
-			pb.serial += 1
-			pb.next = {serial = pb.serial, queue = pb.queue_gen, item = n, track = pb.entries[n].id}
-			resolve(s, &pb.next)
-		}
-	}
-	// The queue ran out, or the next track wasn't ready in time.
-	if st.state == .Ended && st.serial == pb.cur.serial && st.serial != 0 {
-		if n := audio.queue_after(pb.entries, pb.order, pb.index, s.settings.repeat, user = false); n >= 0 && pb.next.serial == 0 {
-			start_item(s, n)
-		}
-	}
-	if e := st.error; e.serial != 0 && e.serial == pb.cur.serial && e.serial != pb.error_seen {
-		pb.error_seen = e.serial
-		expired := e.http_status >= 400 && e.http_status < 500
-		if expired && !pb.cur.retried {
-			// Stream URLs expire. Get a new one and carry on from here.
-			pb.cur.retried = true
-			pb.cur.resolved = false
-			pb.cur.at = st.sample if st.serial == pb.cur.serial else pb.cur.at
-			source_forget_url(&pb.cur)
-			pb.serial += 1
-			pb.cur.serial = pb.serial
-			resolve(s, &pb.cur)
-		} else {
-			pb.message = small(fmt.tprintf("Couldn't play %s: %s", pb.items[pb.cur.item].title, audio.error_text(&e)))
-		}
-	}
+	playback.observe(engine(s), status)
+	artwork_follow(s)
 }
 
 // playback_update runs once a frame after data_update: media commands,
@@ -896,80 +575,18 @@ playback_update :: proc(s: ^State, events: []platform.Event) {
 	// rows after it up, and the queue's tracks with them.
 	d := &s.data
 	if v := queue_list(d); !pb.fake && pb.index >= 0 && v != nil && (pb.loaded != v.loaded_rows || pb.moved != v.moved) {
-		index := pb.index
-		played := order_played(s)
+		e := engine(s)
+		played := playback.order_played(e)
 		queue_follow(s, v)
-		pb.index = queue_find(pb, pb.cur.track, index)
-		pb.cur.item = pb.index
-		if pb.next.serial != 0 {
-			pb.next.item = queue_find(pb, pb.next.track, pb.next.item)
-		}
-		if pb.next_failed.serial != 0 {
-			pb.next_failed.item = queue_find(pb, pb.next_failed.track, pb.next_failed.item)
-		}
-		head := make([]int, len(played), context.temp_allocator)
-		for p, i in played {
-			head[i] = queue_find(pb, p.track, p.item)
-		}
-		queue_reorder(s, head)
+		playback.queue_moved(e, played)
 	}
 	if q := &d.queued; q.source != .None && (q.gen != d.queue_view || !view_loading(q) && q.in_flight == 0 && (pb.index < 0 || pb.loaded == q.loaded_rows)) {
 		queued_drop(d)
 	}
+	artwork_follow(s)
 	s.library.playing = playing_row(s)
 	update_now_playing(s)
 	queue_save(s)
-}
-
-@(private = "file")
-Queue_Place :: struct {
-	item:  int,
-	track: i64,
-}
-
-// order_played is the queue's items in play order up to the current one,
-// then the next if it's chosen, by track and item. When pages move items,
-// the order keeps those and shuffles the rest again.
-@(private = "file")
-order_played :: proc(s: ^State) -> []Queue_Place {
-	if !s.settings.shuffle {
-		return nil
-	}
-	pb := &s.playback
-	out := make([dynamic]Queue_Place, context.temp_allocator)
-	for i in pb.order {
-		append(&out, Queue_Place{i, pb.entries[i].id})
-		if i == pb.index {
-			break
-		}
-	}
-	if pb.next.serial != 0 {
-		append(&out, Queue_Place{pb.next.item, pb.next.track})
-	}
-	return out[:]
-}
-
-// next_failed says whether queue item i is the next track that failed to
-// resolve in this queue.
-@(private = "file")
-next_failed :: proc(pb: ^Playback, i: int) -> bool {
-	f := &pb.next_failed
-	return f.serial != 0 && f.queue == pb.queue_gen && f.item == i && i < len(pb.entries) && f.track == pb.entries[i].id
-}
-
-// queue_find is the queue entry holding track: at, if it does, or else the
-// nearest one before it, where a gap closing in the list moved it.
-@(private = "file")
-queue_find :: proc(pb: ^Playback, track: i64, at: int) -> int {
-	if at >= 0 && at < len(pb.entries) && pb.entries[at].id == track {
-		return at
-	}
-	for i := min(at, len(pb.entries) - 1); i >= 0; i -= 1 {
-		if pb.entries[i].id == track {
-			return i
-		}
-	}
-	return at
 }
 
 // list_key names the open list: its kind and TIDAL id, or the search's
@@ -1259,8 +876,9 @@ playback_restore :: proc(s: ^State, file: Queue_File_Result) {
 		queue_reset(pb, 0)
 		return
 	}
-	queue_reorder(s, {i})
-	start_item(s, i, max(at, 0), paused = true)
+	e := engine(s)
+	playback.reorder(e, {i})
+	playback.start(e, i, max(at, 0), paused = true)
 	pb.cur.rate = int(head.rate)
 	log.infof("app: resumed the queue at item %d of %d, %.1f s in", i, len(pb.entries), playback_position(s))
 }

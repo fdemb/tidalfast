@@ -22,10 +22,10 @@ import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:time"
-import "core:unicode/utf8"
 
 import "../cover"
 import "../jobs"
+import "../playback"
 import "../sys"
 import "../tidal"
 
@@ -37,25 +37,11 @@ PAGE_SIZE :: 100
 PLAYLIST_PAGE :: 50 // TIDAL's cap for playlistsAndFavoritePlaylists
 PLAYLIST_PAGES_MAX :: 100 // the sidebar asks for no more, in case TIDAL ignores the offset
 
-// Small is text with a fixed buffer, for jobs and results.
-Small :: struct {
-	len: u8,
-	buf: [119]u8,
-}
-
-small :: proc(s: string) -> (out: Small) {
-	n := min(len(s), len(out.buf))
-	for n > 0 && n < len(s) && !utf8.rune_start(s[n]) {
-		n -= 1
-	}
-	copy(out.buf[:], s[:n])
-	out.len = u8(n)
-	return
-}
-
-small_str :: proc(s: ^Small) -> string {
-	return string(s.buf[:s.len])
-}
+// Small is text with a fixed buffer, for jobs and results. The player
+// keeps its message in one too.
+Small :: playback.Small
+small :: playback.small
+small_str :: playback.small_str
 
 Source :: enum u8 {
 	None,

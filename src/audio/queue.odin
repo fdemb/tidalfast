@@ -9,6 +9,7 @@ Queue_Entry :: struct {
 	id:        i64, // TIDAL track id, 0 when the entry can't be streamed
 	album_id:  i64,
 	track_num: int,
+	seconds:   int, // TIDAL's length, until the file gives its own
 }
 
 Repeat :: enum u8 {

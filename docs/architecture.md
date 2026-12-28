@@ -14,6 +14,7 @@ src/text/         font loading, shaping (kb_text_shape), rasterizing (CoreText, 
 src/ui/           box tree, layout, interaction, animation
 src/tidal/        the TIDAL API library (package `tidal`)
 src/audio/        decoding, playback, CoreAudio and PipeWire device control
+src/playback/     the play queue's engine on top of src/audio, shared by the app and a headless server
 src/jobs/         bounded priority queues between the UI thread and the workers, plain data
 src/cover/        cover art sizes, decoding on a worker, and the texture cache
 src/cacert/       where libcurl finds CA certificates on Linux when its built-in path is missing
