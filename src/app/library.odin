@@ -1267,7 +1267,7 @@ draw_player_bar :: proc(s: ^State, w, h: f32) {
 		ui.spacer(ui.fill())
 		draw_output_button(s, output_w)
 		ui.spacer(ui.px(OUTPUT_GAP))
-		draw_volume(s, compact, {w - pad, h - status_bar_h(s) - PLAYER_BAR_H - 6})
+		draw_volume(s, compact)
 	}
 	ui.spacer(ui.px(pad))
 }
@@ -1440,13 +1440,14 @@ scroll_volume :: proc(s: ^State, dy: f32) {
 	playback_set_volume(s, level, .Scroll)
 }
 
-draw_volume :: proc(s: ^State, compact: bool, anchor: [2]f32) {
+draw_volume :: proc(s: ^State, compact: bool) {
 	if output_on(s) {
 		bypassed_volume(s, compact)
 	} else if compact {
-		compact_volume(s, anchor)
+		compact_volume(s)
 	} else {
-		volume_controls(s, VOLUME_BUTTON, VOLUME_W)
+		volume_button(s, VOLUME_BUTTON)
+		volume_slider(s, VOLUME_W)
 	}
 	if s.volume_save_at > 0 {
 		if s.ui.time >= s.volume_save_at {
@@ -1496,40 +1497,30 @@ show_volume_bypass :: proc(s: ^State) {
 	s.volume_tip_until = s.ui.time + 2
 }
 
-compact_volume :: proc(s: ^State, anchor: [2]f32) {
-	MENU :: "volume_menu"
-	WIDTH :: 206 + VOLUME_H
-	ui.radius(VOLUME_BUTTON / 2)
-	color := ACCENT if ui.menu_is_open(MENU) else SECONDARY
-	b, sig := icon_button("volume_button", "", .Icon, "Volume", color, 1, VOLUME_BUTTON, {.Focusable, .Scroll_Adjust}, 18)
-	scroll_volume(s, sig.scroll.y)
-	if sig.clicked {
-		ui.open_menu(MENU, anchor - {WIDTH, 0}, up = true)
-	}
-	if ui.menu_is_open(MENU) {
-		for ui.take_key(.Left) || ui.take_key(.Down) {
-			step_volume(s, -VOLUME_STEP)
-		}
-		for ui.take_key(.Right) || ui.take_key(.Up) {
-			step_volume(s, VOLUME_STEP)
-		}
+// compact_volume is the volume where the bar has no room for the slider:
+// the speaker, and once the mouse rests on it a pill that opens to its
+// left with the slider, over what's there. The speaker stays put, so a
+// click still mutes.
+compact_volume :: proc(s: ^State) {
+	ui.row("", {}, ui.px(VOLUME_BUTTON), ui.fill())
+	ui.set_next_radius(VOLUME_BUTTON / 2)
+	ui.set_next_background(SURFACE)
+	ui.set_next_border_color(OUTLINE)
+	pill := ui.box_make("volume_pill", {.Floating_X, .Floating_Y, .Clickable, .Click_Shield, .Clip, .Draw_Background, .Draw_Border})
+	open := ui.reveal(pill)
+	slider_w := open * VOLUME_W
+	pill.background.a = min(pill.open_t * 4, 1)
+	pill.border_color.a = min(pill.open_t * 4, 1)
+	pill.pref_size = {.X = ui.px(VOLUME_BUTTON + slider_w), .Y = ui.px(VOLUME_BUTTON)}
+	pill.fixed_pos = {-slider_w, (PLAYER_BAR_H - 1 - VOLUME_BUTTON) / 2}
+	ui.accessible(pill, .Group, "Volume", volume_percent(s))
+	ui.parent(pill)
+	if open > 0 {
+		volume_slider(s, slider_w)
 	} else {
-		if !volume_tip(s, b) {
-			ui.tooltip(sig, "Volume")
-		}
+		volume_tip(s, pill)
 	}
-	if ui.menu(MENU, WIDTH) {
-		// Give the controls their own focus group so arrow keys adjust volume.
-		ui.row("volume_controls", {}, ui.fill(), ui.px(VOLUME_H))
-		ui.spacer(ui.px(6))
-		volume_controls(s, VOLUME_H, 128)
-		ui.spacer(ui.px(8))
-		ui.text_style(.Medium, 12, TEXT)
-		ui.set_next_text_align(.Right)
-		ui.label(volume_percent(s), ui.px(40), ui.fill())
-		ui.spacer(ui.px(ui.MENU_ITEM_PAD))
-	}
-	b.label = volume_icon(s.settings.volume)
+	volume_button(s, VOLUME_BUTTON)
 }
 
 volume_percent :: proc(s: ^State) -> string {
@@ -1547,34 +1538,42 @@ volume_tip :: proc(s: ^State, anchor: ^ui.Box, held := false) -> bool {
 	return true
 }
 
-volume_controls :: proc(s: ^State, side, width: f32) {
+// volume_button is the speaker, which mutes and unmutes.
+volume_button :: proc(s: ^State, side: f32) {
 	ui.radius(side / 2)
-	muted := s.settings.volume == 0
-	name := "Unmute" if muted else "Mute"
-	icon, button := icon_button("mute", "", .Icon, name, SECONDARY, 1, side, {.Focusable, .Scroll_Adjust}, 17)
-	if button.clicked {
-		if muted {
-			level := s.volume_before_mute
-			playback_set_volume(s, level if level > 0 else VOLUME_DEFAULT)
-		} else {
-			s.volume_before_mute = s.settings.volume
-			playback_set_volume(s, 0)
-		}
-		ui.data_changed()
+	name := "Unmute" if s.settings.volume == 0 else "Mute"
+	icon, sig := icon_button("mute", "", .Icon, name, SECONDARY, 1, side, {.Focusable, .Scroll_Adjust}, 17)
+	if sig.clicked {
+		toggle_mute(s)
 	}
+	scroll_volume(s, sig.scroll.y)
+	if s.ui.time >= s.volume_tip_until {
+		ui.tooltip(sig, name)
+	}
+	icon.label = volume_icon(s.settings.volume)
+}
 
+toggle_mute :: proc(s: ^State) {
+	if s.settings.volume == 0 {
+		level := s.volume_before_mute
+		playback_set_volume(s, level if level > 0 else VOLUME_DEFAULT)
+	} else {
+		s.volume_before_mute = s.settings.volume
+		playback_set_volume(s, 0)
+	}
+	ui.data_changed()
+}
+
+volume_slider :: proc(s: ^State, width: f32) {
 	ui.column("", {.Center_Children}, ui.px(width), ui.fill())
 	slider := ui.column("volume", {.Clickable, .Scroll_Adjust}, ui.fill(), ui.px(VOLUME_H))
 	sig := ui.signal(slider)
 	if (sig.held || sig.released) && slider.rect.w > 2 * SLIDER_PAD {
 		playback_set_volume(s, slider_fraction(slider, sig.mouse.x), .Commit if sig.released else .Drag)
 	} else {
-		scroll_volume(s, sig.scroll.y + button.scroll.y)
+		scroll_volume(s, sig.scroll.y)
 	}
-	if !volume_tip(s, slider, sig.held) {
-		ui.tooltip(button, name)
-	}
-	icon.label = volume_icon(s.settings.volume)
+	volume_tip(s, slider, sig.held)
 	ui.accessible(slider, .Slider, "Volume", volume_percent(s))
 	draw_slider(slider, s.settings.volume, true)
 }

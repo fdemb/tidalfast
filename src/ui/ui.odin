@@ -127,7 +127,9 @@ Box :: struct {
 	active_t:        f32,
 	focus_t:         f32,
 	slide_t:         f32, // a menu's slide into place as it opens
-	open_t:          f32, // menus and tooltips fading in, a switch sliding (slide)
+	open_t:          f32, // menus and tooltips fading in, a switch sliding (slide), a control opening (reveal)
+	open_v:          f32, // how fast open_t moves, for the ones on a spring
+	open_until:      f64, // when an open control closes unless something keeps it open, see reveal
 
 	using build:     Build,
 }
@@ -354,6 +356,7 @@ State :: struct {
 	pool_logged_at: f64,
 
 	scrollbars:     Scrollbars, // how scroll views show their scrollbars, set by the app
+	reduce_motion:  bool, // the user asked the system for less motion, set by the app: what moves jumps, and fades stay
 	debug:          bool, // outline every box, show the key under the mouse
 	animating:      bool, // something is still moving, draw another frame
 }
@@ -1476,6 +1479,25 @@ approach :: proc(u: ^State, v, target, rate, eps: f32) -> f32 {
 	return v + (target - v) * rate
 }
 
+// spring moves x toward target on a critically damped spring, which gets
+// there without passing it. v is its speed, which it keeps when target
+// changes on the way, so it turns around smoothly. omega is how stiff it
+// is: it's 90% there after 3.9 / omega seconds. The step is exact, so the
+// display's refresh rate doesn't change it. It's for values from 0 up to a
+// few units, and jumps with reduce_motion.
+spring :: proc(u: ^State, x, v: ^f32, target, omega: f32) {
+	d := x^ - target
+	c := v^ + omega * d
+	e := math.exp(-omega * u.dt)
+	x^ = target + (d + c * u.dt) * e
+	v^ = (c - omega * (d + c * u.dt)) * e
+	if u.reduce_motion || (abs(x^ - target) < 0.002 && abs(v^) < 0.05) {
+		x^, v^ = target, 0
+		return
+	}
+	u.animating = true
+}
+
 // scroll_box applies this frame's scroll to a scroll view. Trackpad deltas
 // move the view straight away, momentum included, since the shell supplies
 // the inertia: macOS's own, or the Linux shell's. Wheel lines move the
@@ -1493,7 +1515,7 @@ scroll_box :: proc(u: ^State, b: ^Box) {
 	}
 	size := build_size(b)
 	limit := [2]f32{max(b.view_bounds.x - size.x, 0), max(b.view_bounds.y - size.y, 0)}
-	rate := 1 - math.exp(-u.dt * 20)
+	rate := 1 - math.exp(-u.dt * 20) if !u.reduce_motion else 1
 	unused: [2]f32
 	for axis in 0 ..< 2 {
 		overflow := Box_Flag.Allow_Overflow_X if axis == 0 else .Allow_Overflow_Y
@@ -1769,6 +1791,11 @@ dropped :: proc(b: ^Box) -> (payload: u64, ok: bool) {
 // no state because the pool was full.
 pool_stats :: proc(u: ^State) -> (used, capacity, misses: int) {
 	return u.box_count, MAX_BOXES, u.pool_misses
+}
+
+// reduce_motion says whether what moves should jump instead.
+reduce_motion :: proc() -> bool {
+	return ctx.reduce_motion
 }
 
 // request_frame asks for another frame, for app animations.

@@ -32,6 +32,8 @@ first_frames_match_the_next :: proc(t: ^testing.T) {
 		s := library_state(true)
 		defer library_state_free(s)
 		load_fallbacks(&fonts, s.rows)
+		// What slides into place moves between the two frames on purpose.
+		s.ui.reduce_motion = true
 		// Past the first second, which a new view's floating scrollbar
 		// takes as having just scrolled.
 		f := Frame{fonts = &fonts, size = size, now = 100}

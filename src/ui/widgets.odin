@@ -345,16 +345,48 @@ scroll_to :: proc(view: ^Box, y0, y1: f32) {
 	ctx.animating = true
 }
 
-// slide eases keyed box b's open_t toward 1 while on and toward 0 while
-// not, and returns it, for a switch's knob. A box on its first frame starts
-// where it's going. rate is how fast it goes, in e-folds a second.
-slide :: proc(b: ^Box, on: bool, rate: f32 = 24) -> f32 {
+// slide moves keyed box b's open_t toward 1 while on and toward 0 while
+// not, on a spring as stiff as omega, and returns it, for a switch's knob.
+// A box on its first frame starts where it's going.
+slide :: proc(b: ^Box, on: bool, omega: f32 = 30) -> f32 {
 	u := ctx
 	target: f32 = 1 if on else 0
 	if b.first_frame == u.frame {
-		b.open_t = target
+		b.open_t, b.open_v = target, 0
 	}
-	b.open_t = approach(u, b.open_t, target, 1 - math.exp(-u.dt * rate), 0.01)
+	spring(u, &b.open_t, &b.open_v, target, omega)
+	return b.open_t
+}
+
+REVEAL_AFTER :: 0.06 // seconds the mouse rests on a control before it opens, so passing over it doesn't
+REVEAL_GRACE :: 0.085 // seconds it stays open once the mouse is off it, so a slip doesn't close it
+
+// reveal is how far open keyed box b is, from 0 to 1, for a control that
+// opens into more of itself while the mouse is on it or on a clickable box
+// right inside it, while one of them is pressed, and while the keyboard's
+// focus is there. It opens a little faster than it closes.
+reveal :: proc(b: ^Box) -> f32 {
+	u := ctx
+	holds :: proc(u: ^State, b: ^Box, key: Key) -> bool {
+		h, at := find_hit(u, key)
+		return at >= 0 && (h.key == b.key || h.click_parent == b.key)
+	}
+	on := holds(u, b, u.active[.Left]) || (u.focus_visible && holds(u, b, u.focus))
+	if !on && holds(u, b, u.hot) {
+		opens := u.hot_since + REVEAL_AFTER
+		on = b.open_t > 0 || u.time >= opens
+		if !on {
+			wake_at(opens)
+		}
+	}
+	if on {
+		b.open_until = u.time + REVEAL_GRACE
+	}
+	open := u.time < b.open_until
+	if open && !on {
+		wake_at(b.open_until)
+	}
+	spring(u, &b.open_t, &b.open_v, 1 if open else 0, 34 if open else 29)
 	return b.open_t
 }
 
@@ -485,7 +517,7 @@ menu :: proc(id: string, width: f32 = 220) -> bool {
 	// in from pos, fast and then slower, and fades out where it is.
 	left := 1 - b.slide_t
 	b.fixed_pos = u.menu_pos
-	b.slide = MENU_SLIDE * left * left * left
+	b.slide = MENU_SLIDE * left * left * left if !u.reduce_motion else 0
 	b.keep_in_window = true
 	b.above = u.menu_up
 	b.flip_y = b.fixed_pos.y

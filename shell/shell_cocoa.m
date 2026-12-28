@@ -107,6 +107,16 @@ static uint32_t held_mouse_buttons(void) {
   return held;
 }
 
+// System Settings > Accessibility > Display > Reduce motion.
+static bool g_reduce_motion;
+
+static void read_reduce_motion(void) {
+  bool reduce = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+  if (reduce == g_reduce_motion) return;
+  g_reduce_motion = reduce;
+  request_redraw();
+}
+
 // A frame that asks for another from inside app_frame, as a resize can,
 // gets the next one; the app is never re-entered.
 static void draw_frame(void) {
@@ -133,6 +143,7 @@ static void draw_frame(void) {
       .titlebar_height = titlebar > 0 ? titlebar : 0,
       .titlebar_inset = titlebar > 0 && zoom ? NSMaxX(zoom.frame) : 0,
       .frame_interval = g_tick_interval,
+      .reduce_motion = g_reduce_motion,
   };
   queue_take(&input.events, &input.event_count, &input.text, &input.text_length);
   Frame_Result result;
@@ -1196,6 +1207,13 @@ static void setup_blur_reference(void) {
   [center addObserverForName:NSWindowDidDeminiaturizeNotification object:g_window queue:nil usingBlock:^(NSNotification *n) {
     update_parking(true);
   }];
+  read_reduce_motion();
+  [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
+                                                              object:nil
+                                                               queue:NSOperationQueue.mainQueue
+                                                          usingBlock:^(NSNotification *n) {
+                                                            read_reduce_motion();
+                                                          }];
   // The app stops the caret blinking without the keyboard.
   for (NSNotificationName name in @[ NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification ]) {
     [NSNotificationCenter.defaultCenter addObserverForName:name

@@ -340,7 +340,7 @@ player_bar_fits_at_every_width :: proc(t: ^testing.T) {
 		bar := find_box(root, "player")
 		progress := find_box(root, "progress")
 		volume := find_box(root, "volume")
-		button := find_box(root, "volume_button")
+		button := find_box(root, "volume_pill")
 		if w < app.VOLUME_INLINE_AT {
 			testing.expect(t, volume == nil)
 			volume = button
@@ -378,6 +378,9 @@ player_bar_fits_at_every_width :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
+// In a narrow window the slider opens out of the speaker once the mouse
+// rests on it. A pass over it doesn't open it, a slip off it doesn't close
+// it, and a drag keeps it open wherever the mouse goes.
 @(test)
 compact_volume_opens_drags_and_closes :: proc(t: ^testing.T) {
 	arena: mem.Dynamic_Arena
@@ -387,31 +390,57 @@ compact_volume_opens_drags_and_closes :: proc(t: ^testing.T) {
 	s := library_state(true)
 	defer library_state_free(s)
 	s.bar_over_content = true
-	f := Frame{size = {480, 520}}
-	library_frame(t, s, &f)
-	library_frame(t, s, &f, press(s, "Volume"))
-	for _ in 0 ..< 20 {
+	// Past the first second, when the lists' scrollbars show and fade.
+	f := Frame{size = {480, 520}, now = 100}
+	for _ in 0 ..< 3 {
 		library_frame(t, s, &f)
 	}
-	slider := find_box(s.ui.floating_root, "volume")
-	if !testing.expect(t, slider != nil && s.ui.menu_open) {
-		return
+	frames :: proc(t: ^testing.T, s: ^app.State, f: ^Frame, n: int) {
+		for _ in 0 ..< n {
+			library_frame(t, s, f)
+		}
 	}
-	r := slider.rect
-	testing.expect(t, r.y + r.h < f.size.y - app.PLAYER_BAR_H)
-	y := r.y + r.h / 2
+	rest := find_box(s.ui.root, "volume_pill").rect
+	testing.expect(t, rest.w == app.VOLUME_BUTTON && find_box(s.ui.root, "volume") == nil)
+	x, y := rest.x + rest.w / 2, rest.y + rest.h / 2
+	away := platform.Event{kind = .Mouse_Move, x = 100, y = y} // not over a list, whose scrollbar would show
+
+	library_frame(t, s, &f, {kind = .Mouse_Move, x = x, y = y})
+	library_frame(t, s, &f)
+	library_frame(t, s, &f, away)
+	frames(t, s, &f, 20)
+	testing.expect_value(t, find_box(s.ui.root, "volume_pill").rect.w, app.VOLUME_BUTTON)
+
+	library_frame(t, s, &f, {kind = .Mouse_Move, x = x, y = y})
+	frames(t, s, &f, 40)
+	pill := find_box(s.ui.root, "volume_pill").rect
+	testing.expect_value(t, pill, render.Rect{rest.x - app.VOLUME_W, rest.y, app.VOLUME_BUTTON + app.VOLUME_W, rest.h})
+	testing.expect(t, find_box(s.ui.root, "mute").rect.x == rest.x, "the speaker stays put")
+	testing.expect(t, !f.animating, "it settles")
+
+	library_frame(t, s, &f, away)
+	frames(t, s, &f, 3)
+	library_frame(t, s, &f, {kind = .Mouse_Move, x = x, y = y})
+	testing.expect_value(t, find_box(s.ui.root, "volume_pill").rect.w, pill.w)
+
+	r := find_box(s.ui.root, "volume").rect
+	library_frame(t, s, &f, {kind = .Mouse_Move, x = r.x + r.w / 2, y = y})
 	library_frame(t, s, &f, {kind = .Mouse_Down, x = r.x + r.w / 2, y = y, button = .Left})
 	testing.expect_value(t, s.settings.volume, 0.5)
-	library_frame(t, s, &f, {kind = .Mouse_Up, x = r.x + r.w - 1, y = y, button = .Left})
+	library_frame(t, s, &f, {kind = .Mouse_Move, x = r.x + r.w - 1, y = f.size.y - 4})
+	frames(t, s, &f, 20)
+	testing.expect_value(t, find_box(s.ui.root, "volume_pill").rect.w, pill.w)
+	library_frame(t, s, &f, {kind = .Mouse_Up, x = r.x + r.w - 1, y = f.size.y - 4, button = .Left})
 	testing.expect_value(t, s.settings.volume, 1)
-	library_frame(t, s, &f, {kind = .Key_Down, key = .Left})
-	testing.expect_value(t, s.settings.volume, 1 - app.VOLUME_STEP)
-	library_frame(t, s, &f, {kind = .Key_Down, key = .Escape})
-	testing.expect(t, !s.ui.menu_open)
-	library_frame(t, s, &f, press(s, "Volume"))
+	frames(t, s, &f, 40)
+	library_frame(t, s, &f, dt = 2) // the scrollbar of the list under the bar goes
+	frames(t, s, &f, 40)
+	testing.expect_value(t, find_box(s.ui.root, "volume_pill").rect.w, app.VOLUME_BUTTON)
+	testing.expect(t, find_box(s.ui.root, "volume") == nil && !f.animating)
+
 	f.size.x = 1100
 	library_frame(t, s, &f)
-	testing.expect(t, !s.ui.menu_open && find_box(s.ui.root, "volume") != nil)
+	testing.expect(t, find_box(s.ui.root, "volume_pill") == nil && find_box(s.ui.root, "volume") != nil)
 }
 
 // A list still loading when it closes goes on loading in d.queued. Gaps
@@ -556,11 +585,9 @@ mute_restores_the_volume_in_both_layouts :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.settings.volume, 0)
 	f.size.x = 480
 	library_frame(t, s, &f)
-	library_frame(t, s, &f, press(s, "Volume"))
 	library_frame(t, s, &f, press(s, "Unmute"))
 	testing.expect_value(t, s.settings.volume, 0.37)
-	testing.expect(t, s.ui.menu_open)
-	library_frame(t, s, &f, key(.Right))
+	library_frame(t, s, &f, key(.Up, {ui.PRIMARY}))
 	level := s.settings.volume
 	testing.expect_value(t, level, 0.37 + app.VOLUME_STEP)
 	library_frame(t, s, &f, press(s, "Mute"))
@@ -684,7 +711,7 @@ volume_percentage_tracks_adjustments_then_expires :: proc(t: ^testing.T) {
 	library_frame(t, s, &f)
 	tip = find_box(s.ui.floating_root, "volume_preview")
 	testing.expect(t, tip != nil && tip.label == "60%")
-	library_frame(t, s, &f, press(s, "Volume"))
+	library_frame(t, s, &f, dt = 2)
 	testing.expect(t, find_box(s.ui.floating_root, "volume_preview") == nil)
 }
 
@@ -721,16 +748,17 @@ scroll_adjusts_only_the_target_volume_without_momentum :: proc(t: ^testing.T) {
 	testing.expect(t, s.settings.volume > level)
 	f.size.x = 480
 	library_frame(t, s, &f)
-	r = find_box(s.ui.root, "volume_button").rect
+	r = find_box(s.ui.root, "volume_pill").rect
 	x, y = r.x + r.w / 2, r.y + r.h / 2
 	library_frame(t, s, &f, {kind = .Mouse_Move, x = x, y = y}, {kind = .Scroll, x = x, y = y, dy = 80})
-	testing.expect(t, !s.ui.menu_open && s.settings.volume == 1)
-	library_frame(t, s, &f, press(s, "Volume"))
-	library_frame(t, s, &f, dt = 1)
-	r = find_box(s.ui.floating_root, "volume").rect
+	testing.expect_value(t, s.settings.volume, 1)
+	for _ in 0 ..< 40 {
+		library_frame(t, s, &f)
+	}
+	r = find_box(s.ui.root, "volume").rect
 	x, y = r.x + r.w / 2, r.y + r.h / 2
 	library_frame(t, s, &f, {kind = .Mouse_Move, x = x, y = y}, {kind = .Scroll, x = x, y = y, dy = -80})
-	testing.expect(t, s.ui.menu_open && s.settings.volume == 0)
+	testing.expect_value(t, s.settings.volume, 0)
 	st, ok := app.settings_load(path)
 	testing.expect(t, ok && st.volume == 1)
 	library_frame(t, s, &f, dt = 1)

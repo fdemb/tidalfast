@@ -232,6 +232,16 @@ static RECT window_rect_for(LONG w, LONG h, UINT dpi) {
   return r;
 }
 
+// Settings > Accessibility > Visual effects > Animation effects, off.
+static bool g_reduce_motion;
+
+static void read_reduce_motion(void) {
+  BOOL animate = TRUE;
+  if (!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0) || !animate == g_reduce_motion) return;
+  g_reduce_motion = !animate;
+  request_redraw();
+}
+
 // A frame's work can send the window a message: the input method's
 // answer to ImmNotifyIME, or a sent message from another thread while a
 // call waits. If that message asks for a frame, it gets the next one; the
@@ -250,6 +260,7 @@ static void draw_frame(void) {
       .frame_interval = (float)refresh_interval(),
       .titlebar_height = titlebar_height(),
       .window = WINDOW_FLAG_BUTTONS | (IsZoomed(g_window) ? WINDOW_FLAG_MAXIMIZED : 0),
+      .reduce_motion = g_reduce_motion,
   };
   queue_take(&input.events, &input.event_count, &input.text, &input.text_length);
   g_in_frame = true;
@@ -831,6 +842,9 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     return 0;
   }
+  case WM_SETTINGCHANGE:
+    read_reduce_motion();
+    break;
   case WM_SETFOCUS:
     g_key_window = true;
     modifiers_changed();
@@ -1262,6 +1276,7 @@ static bool open_window(void) {
   // No text field has the focus yet, so no input method.
   ime_enable(false);
   update_size();
+  read_reduce_motion();
   return true;
 }
 

@@ -237,11 +237,16 @@ settings_switch :: proc(label: string, on: bool) -> bool {
 		ui.accessible(b, .Button, label, value = "On" if on else "Off", selected = on)
 		clicked = ui.signal(b).clicked
 		inset: f32 = (SWITCH_H - SWITCH_KNOB) / 2
-		ui.spacer(ui.px(inset + t * (SWITCH_W - SWITCH_KNOB - 2 * inset)))
-		ui.column("", {.Center_Children}, ui.px(SWITCH_KNOB), ui.fill())
+		// The knob is a little longer while it moves or is pressed.
+		knob: f32 = SWITCH_KNOB
+		if !ui.reduce_motion() {
+			knob += min(abs(b.open_v) * 0.4, 2.5) + 2 * b.active_t
+		}
+		ui.spacer(ui.px(inset + t * (SWITCH_W - knob - 2 * inset)))
+		ui.column("", {.Center_Children}, ui.px(knob), ui.fill())
 		ui.set_next_background(mix(SWITCH_KNOB_OFF, WINDOW_BG, t))
 		ui.set_next_radius(SWITCH_KNOB / 2)
-		ui.box_make("", {.Draw_Background}, ui.px(SWITCH_KNOB), ui.px(SWITCH_KNOB))
+		ui.box_make("", {.Draw_Background}, ui.px(knob), ui.px(SWITCH_KNOB))
 	}
 	ui.spacer(ui.fill())
 	return clicked

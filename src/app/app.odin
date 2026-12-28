@@ -50,6 +50,7 @@ State :: struct {
 	volume_save_at: f64,
 	playback:     Playback,
 	search:       Search,
+	motion:       Motion,
 	pending:      Pending, // what the frame being built asked for, done after it
 	history:      History,
 	access_sent:  u64, // hash of the accessibility tree the shell has
@@ -274,6 +275,7 @@ start :: proc(s: ^State, shell: ^platform.Shell) {
 	s.log_render = os.get_env("TIDALFAST_LOG_RENDER", context.temp_allocator) != ""
 	s.blur_reference = os.get_env("TIDALFAST_BLUR_REFERENCE", context.temp_allocator) != ""
 	s.status_bar = os.get_env("TIDALFAST_STATUS_BAR", context.temp_allocator) != ""
+	s.motion.forced = os.get_env("TIDALFAST_REDUCE_MOTION", context.temp_allocator) != ""
 
 	// TIDALFAST_SPALL=path writes a spall trace of every frame to path. Only
 	// the fd is used after this.
@@ -386,6 +388,7 @@ update_and_draw :: proc(s: ^State, input: ^platform.Frame_Input, shell: ^platfor
 	lists_window_key(s, bool(input.key_window))
 	playback_update(s, events)
 	s.ui.scrollbars = s.settings.scrollbars
+	motion_frame(s, input, shell)
 	s.bar_over_content = s.blur_reference || (render.BACKDROPS && s.settings.bar == .Blurred)
 
 	// Backtick toggles the frame-time overlay.

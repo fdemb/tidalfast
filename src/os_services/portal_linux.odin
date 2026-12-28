@@ -43,6 +43,27 @@ FIELD_SIGNATURE :: 8
 // without a session bus or a portal, or when the portal has no such
 // string.
 portal_setting_string :: proc(namespace, key: string, allocator := context.allocator) -> (value: string, ok: bool) {
+	s := variant_string(portal_setting(namespace, key) or_return) or_return
+	return strings.clone(s, allocator), true
+}
+
+// portal_reduced_motion says whether the user asked the desktop for less
+// motion: the portal's own setting, or GNOME's Animations switch, for a
+// portal from before that setting.
+portal_reduced_motion :: proc() -> bool {
+	if body, ok := portal_setting("org.freedesktop.appearance", "reduced-motion"); ok {
+		if v, is_number := variant_number(body); is_number && v == 1 {
+			return true
+		}
+	}
+	body := portal_setting("org.gnome.desktop.interface", "enable-animations") or_else {}
+	v, ok := variant_number(body)
+	return ok && v == 0
+}
+
+// portal_setting is the reply with a setting's value, in temp memory.
+@(private = "file")
+portal_setting :: proc(namespace, key: string) -> (value: Dbus_Body, ok: bool) {
 	fd := bus_connect() or_return
 	defer posix.close(fd)
 	body := make([dynamic]u8, context.temp_allocator)
@@ -60,11 +81,10 @@ portal_setting_string :: proc(namespace, key: string, allocator := context.alloc
 		clear(&out)
 		reply, kind := read_reply(fd, serial) or_return
 		if kind == DBUS_RETURN {
-			s := variant_string(reply) or_return
-			return strings.clone(s, allocator), true
+			return reply, true
 		}
 	}
-	return "", false
+	return {}, false
 }
 
 // bus_connect connects to the session bus and authenticates, up to the
@@ -271,40 +291,54 @@ header_fields :: proc(header: []u8) -> (reply_serial: u32, signature: string, ok
 // variant_string is the string in a body that is a variant, unwrapping
 // variants inside it.
 variant_string :: proc(body: Dbus_Body) -> (value: string, ok: bool) {
-	if body.signature != "v" {
+	sig, off := variant_open(body) or_return
+	b := body.data
+	off = align(off, 4)
+	if sig != "s" || off + 4 > len(b) {
 		return "", false
 	}
+	length, _ := endian.get_u32(b[off:off + 4], .Little)
+	off += 4
+	if off + int(length) + 1 > len(b) || b[off + int(length)] != 0 {
+		return "", false
+	}
+	return string(b[off:off + int(length)]), true
+}
+
+// variant_number is variant_string for an unsigned number, or a boolean as
+// 0 or 1.
+variant_number :: proc(body: Dbus_Body) -> (value: u32, ok: bool) {
+	sig, off := variant_open(body) or_return
+	off = align(off, 4)
+	if (sig != "u" && sig != "b") || off + 4 > len(body.data) {
+		return 0, false
+	}
+	return endian.get_u32(body.data[off:off + 4], .Little)
+}
+
+// variant_open is the type of the value in a body that is a variant, past
+// any variants around it, and where the value starts, before its padding.
+@(private = "file")
+variant_open :: proc(body: Dbus_Body) -> (sig: string, off: int, ok: bool) {
+	if body.signature != "v" {
+		return "", 0, false
+	}
 	b := body.data
-	off := 0
 	for _ in 0 ..< 4 {
 		if off >= len(b) {
-			return "", false
+			return "", 0, false
 		}
 		n := int(b[off])
 		if off + 1 + n + 1 > len(b) {
-			return "", false
+			return "", 0, false
 		}
-		sig := string(b[off + 1:off + 1 + n])
+		sig = string(b[off + 1:off + 1 + n])
 		off += 1 + n + 1
-		switch sig {
-		case "v":
-			continue
-		case "s":
-			off = align(off, 4)
-			if off + 4 > len(b) {
-				return "", false
-			}
-			length, _ := endian.get_u32(b[off:off + 4], .Little)
-			off += 4
-			if off + int(length) + 1 > len(b) || b[off + int(length)] != 0 {
-				return "", false
-			}
-			return string(b[off:off + int(length)]), true
-		case:
-			return "", false
+		if sig != "v" {
+			return sig, off, true
 		}
 	}
-	return "", false
+	return "", 0, false
 }
 
 // dbus_call is a method call message with the body given, which has

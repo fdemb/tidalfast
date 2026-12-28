@@ -41,6 +41,22 @@ portal_reply_gives_the_string :: proc(t: ^testing.T) {
 	testing.expect(t, !ok, "a body that isn't a variant")
 }
 
+// The reduced motion setting is a number, and GNOME's animations a boolean.
+@(test)
+portal_reply_gives_the_number :: proc(t: ^testing.T) {
+	for sig in ([]string{"u", "b"}) {
+		body := []u8{1, 'v', 0, 1, sig[0], 0, 0, 0, 1, 0, 0, 0}
+		value, ok := os_services.variant_number({body, "v"})
+		testing.expect(t, ok && value == 1)
+		for n in 0 ..< len(body) {
+			_, cut_ok := os_services.variant_number({body[:n], "v"})
+			testing.expectf(t, !cut_ok, "a body cut to %d bytes", n)
+		}
+	}
+	_, ok := os_services.variant_number({os_services.dbus_variant_body("1"), "v"})
+	testing.expect(t, !ok, "a string isn't a number")
+}
+
 // A method call is laid out as the D-Bus spec says: the fixed header, the
 // fields padded to 8, the body after them, its length in the header.
 @(test)
