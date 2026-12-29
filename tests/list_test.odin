@@ -368,7 +368,8 @@ player_bar_fits_at_every_width :: proc(t: ^testing.T) {
 		testing.expectf(t, abs(fill.rect.w - rail.rect.w * 3500 / 3725) < 0.5, "%v: the fill is %v of a %v rail", w, fill.rect.w, rail.rect.w)
 		testing.expectf(t, right(at.rect) <= progress.rect.x + 0.01 && right(progress.rect) <= left.rect.x + 0.01, "%v: the rail overlaps the times", w)
 		output := find_box(root, "###output")
-		testing.expect(t, right(left.rect) <= output.rect.x && right(output.rect) <= volume.rect.x)
+		devices := find_box(root, "devices")
+		testing.expectf(t, right(left.rect) <= devices.rect.x + 0.01 && right(devices.rect) <= output.rect.x + 0.01 && right(output.rect) <= volume.rect.x + 0.01, "%v: the buttons overlap", w)
 		testing.expectf(t, right(volume.rect) <= w + 0.01 && right(left.rect) <= w + 0.01, "%v: the bar runs off the window", w)
 		for label in ([]^ui.Box{at, left}) {
 			need := ui.text_width(.Regular, 11, label.label)

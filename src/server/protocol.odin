@@ -14,7 +14,8 @@ package server
 // with a "cmd":
 //
 //     {"cmd":"play","index":0,"position":12.5,"paused":false,"items":[
-//         {"id":1001,"title":"…","artist":"…","album":"…","cover":"…","seconds":215,"album_id":7,"track_num":1}, …]}
+//         {"id":1001,"title":"…","artist":"…","album":"…","cover":"…","seconds":215,"album_id":7,"track_num":1,
+//          "artists":[{"id":31,"name":"…"}]}, …]}
 //     {"cmd":"pause"}  {"cmd":"resume"}  {"cmd":"toggle"}  {"cmd":"next"}  {"cmd":"previous"}  {"cmd":"stop"}
 //     {"cmd":"seek","position":30}
 //     {"cmd":"volume","value":0.8}
@@ -25,7 +26,13 @@ package server
 // and plays from index. index, position and paused may be left out for 0, 0
 // and false, and so may any field of an item but its id. An id of 0 is an
 // item that can't be played, and index can't name one. Positions and lengths
-// are in seconds, up to 7 days. A queue holds up to 100,000 items.
+// are in seconds, up to 7 days. A queue holds up to 100,000 items. artist is
+// the line to show, and artists, up to 32, are the ones it names, for a
+// client to link to.
+//
+// With shuffle on the server shuffles the items after the current one. A
+// client moving a queue that's already shuffled can add "order", every index
+// of items once, in play order. With shuffle off it's ignored.
 //
 // These use the queue the server has:
 //
@@ -55,7 +62,8 @@ package server
 // queue gets a page of the queue in play order:
 //
 //     {"type":"queue","generation":7,"count":120,"from":0,"items":[
-//         {"index":37,"id":1038,"title":"…","artist":"…","album":"…","cover":"…","seconds":215,"album_id":7,"track_num":1}, …]}
+//         {"index":37,"id":1038,"title":"…","artist":"…","album":"…","cover":"…","seconds":215,"album_id":7,"track_num":1,
+//          "artists":[{"id":31,"name":"…"}]}, …]}
 //
 // from is a place in the play order, 0 by default. The current item's is the
 // status's place, so a client can ask for only what's next. count is at most
@@ -72,20 +80,25 @@ package server
 //
 //     {"type":"ok","id":12,"generation":8}
 //
-// with the queue's generation after it. The status that shows what the
-// command did comes after the ok. Without an id only an error, a page or a
-// pong is sent.
+// with the queue's generation after it. A status always follows the ok, even
+// when the command changed nothing, so a client that shows a command's
+// result at once can ignore the statuses that come before the ok. Without an
+// id only an error, a page or a pong is sent.
 //
 // The server sends a hello as soon as a client connects,
 //
-//     {"type":"hello","protocol":1,"name":"Living room"}
+//     {"type":"hello","protocol":1,"name":"Living room","id":"5f0c…"}
+//
+// id stays the same when the server restarts or gets another address or name,
+// and mDNS gives the same one. A server without one leaves it "".
 //
 // and a status once the client has said hello, and then whenever it changes.
 // A client that's slow to read gets only the latest:
 //
 //     {"type":"status","state":"playing","advancing":true,"waiting":"","generation":7,"index":37,"place":0,"count":120,
 //      "position":81.204,"duration":215,"volume":0.8,"shuffle":true,"repeat":"off",
-//      "track":{"id":1038,"title":"…","artist":"…","album":"…","cover":"…"},"message":""}
+//      "track":{"id":1038,"title":"…","artist":"…","album":"…","cover":"…","seconds":215,"album_id":7,"track_num":1,
+//               "artists":[{"id":31,"name":"…"}]},"message":""}
 //
 // state is "stopped", "playing", "paused" or "ended". position is where the
 // track was when the status was sent. While advancing is true it moves on
@@ -126,10 +139,12 @@ import "core:strings"
 import "core:sync"
 
 import "../audio"
+import "../discovery"
 import "../playback"
 import "../tidal"
 
 PROTOCOL :: 1
+#assert(PROTOCOL == discovery.PROTOCOL)
 
 HELLO_FIRST :: "The first line has to be a hello: {\"cmd\":\"hello\",\"protocol\":1}"
 HELLO_LATE :: "The hello took too long."
@@ -168,6 +183,9 @@ held_text :: proc(e: ^tidal.Api_Error) -> string {
 	}
 	return WAITING_NETWORK
 }
+
+// MAX_ARTISTS bounds an item's artists.
+MAX_ARTISTS :: 32
 
 // MAX_ID is the highest whole number up to which a float, as JSON's numbers
 // are read, holds every one.
@@ -312,7 +330,33 @@ parse_play :: proc(obj: json.Object) -> (cmd: Command, problem: string) {
 		arena_free(cmd.arena)
 		return {}, "The item at play's index can't be played, since its id is 0."
 	}
+	if "order" in obj {
+		if cmd.order = parse_order(obj, len(cmd.items), vmem.arena_allocator(cmd.arena)); cmd.order == nil {
+			arena_free(cmd.arena)
+			return {}, "play's order has to have every index of its items once."
+		}
+	}
 	return cmd, ""
+}
+
+// parse_order reads obj's order, or nil if it isn't every index below n once.
+@(private = "file")
+parse_order :: proc(obj: json.Object, n: int, a: runtime.Allocator) -> []int {
+	list, is_array := obj["order"].(json.Array)
+	if !is_array || len(list) != n {
+		return nil
+	}
+	order := make([]int, n, a)
+	seen := make([]bool, n, context.temp_allocator)
+	for v, i in list {
+		index, ok := whole_value(v, i64(n - 1))
+		if !ok || seen[index] {
+			return nil
+		}
+		seen[index] = true
+		order[i] = int(index)
+	}
+	return order
 }
 
 @(private = "file")
@@ -427,6 +471,32 @@ parse_item :: proc(value: json.Value, it: ^Item, a: runtime.Allocator) -> (probl
 		}
 		f.to^ = strings.clone(s, a)
 	}
+	return parse_artists(obj, it, a)
+}
+
+@(private = "file")
+parse_artists :: proc(obj: json.Object, it: ^Item, a: runtime.Allocator) -> (problem: string) {
+	WRONG :: "An item's artists have to be a list of up to 32 objects, each with an id and a name."
+	if "artists" not_in obj {
+		return ""
+	}
+	list, is_array := obj["artists"].(json.Array)
+	if !is_array || len(list) > MAX_ARTISTS {
+		return WRONG
+	}
+	it.artists = make([]Artist, len(list), a)
+	for v, i in list {
+		artist, is_obj := v.(json.Object)
+		if !is_obj {
+			return WRONG
+		}
+		id, id_ok := whole(artist, "id", MAX_ID)
+		name, name_ok := text(artist, "name")
+		if !id_ok || !name_ok {
+			return WRONG
+		}
+		it.artists[i] = {id, strings.clone(name, a)}
+	}
 	return ""
 }
 
@@ -476,6 +546,8 @@ hello_line :: proc(srv: ^Server, allocator := context.allocator) -> string {
 	b := strings.builder_make(allocator)
 	fmt.sbprintf(&b, `{{"type":"hello","protocol":%d,"name":`, PROTOCOL)
 	write_json_string(&b, srv.opts.name)
+	strings.write_string(&b, `,"id":`)
+	write_json_string(&b, srv.opts.id)
 	strings.write_string(&b, "}\n")
 	return strings.to_string(b)
 }
@@ -528,17 +600,19 @@ queue_line :: proc(srv: ^Server, cmd: ^Command, allocator := context.allocator) 
 		}
 		it := &srv.items[order[place]]
 		fmt.sbprintf(&b, `{{"index":%d,`, order[place])
-		write_track(&b, it)
-		fmt.sbprintf(&b, `,"seconds":%d,"album_id":%d,"track_num":%d}}`, it.seconds, it.album_id, it.track_num)
+		write_item(&b, it)
+		strings.write_byte(&b, '}')
 	}
 	strings.write_string(&b, "]}\n")
 	return strings.to_string(b)
 }
 
-// write_track writes the fields a status and a queue page both have.
-@(private = "file")
-write_track :: proc(b: ^strings.Builder, it: ^Item) {
-	fmt.sbprintf(b, `"id":%d,"title":`, it.id)
+// write_item writes an item's fields, without the braces around them. The
+// client writes the items it sends with it too.
+write_item :: proc(b: ^strings.Builder, it: ^Item) {
+	strings.write_string(b, `"id":`)
+	strings.write_i64(b, it.id)
+	strings.write_string(b, `,"title":`)
 	write_json_string(b, it.title)
 	strings.write_string(b, `,"artist":`)
 	write_json_string(b, it.artist)
@@ -546,6 +620,23 @@ write_track :: proc(b: ^strings.Builder, it: ^Item) {
 	write_json_string(b, it.album)
 	strings.write_string(b, `,"cover":`)
 	write_json_string(b, it.cover)
+	strings.write_string(b, `,"seconds":`)
+	strings.write_int(b, it.seconds)
+	strings.write_string(b, `,"album_id":`)
+	strings.write_i64(b, it.album_id)
+	strings.write_string(b, `,"track_num":`)
+	strings.write_int(b, it.track_num)
+	if len(it.artists) > 0 {
+		strings.write_string(b, `,"artists":[`)
+		for a, i in it.artists {
+			strings.write_string(b, `{"id":` if i == 0 else `,{"id":`)
+			strings.write_i64(b, a.id)
+			strings.write_string(b, `,"name":`)
+			write_json_string(b, a.name)
+			strings.write_byte(b, '}')
+		}
+		strings.write_byte(b, ']')
+	}
 }
 
 // state_name is the status's state.
@@ -621,7 +712,7 @@ status_line :: proc(srv: ^Server, allocator := context.allocator) -> string {
 	fmt.sbprintf(&b, `,"generation":%d,"index":%d,"place":%d,"count":%d,"position":%.3f,"duration":%.3f,"volume":%.3f,"shuffle":%v,"repeat":"%s","track":`, srv.generation, e.index, place, len(srv.items), playback.position(e), playback.duration(e), srv.volume, e.shuffle, repeat[e.repeat])
 	if e.index >= 0 && e.index < len(srv.items) {
 		strings.write_byte(&b, '{')
-		write_track(&b, &srv.items[e.index])
+		write_item(&b, &srv.items[e.index])
 		strings.write_byte(&b, '}')
 	} else {
 		strings.write_string(&b, "null")

@@ -87,7 +87,7 @@ reveal_playing :: proc(s: ^State) -> bool {
 	}
 	pb := &s.playback
 	showing := list_key(s) == key && s.library.table_shown
-	s.library.reveal = {on = true, jump = !showing, key = key, track = 0 if pb.fake else pb.entries[pb.index].id}
+	s.library.reveal = {on = true, jump = !showing, key = key, track = 0 if pb.fake else playing_track(s)}
 	defer s.library.reveal.search = s.search.gen
 	if showing {
 		return true
@@ -182,7 +182,9 @@ playing_cover :: proc(s: ^State, item: ^Queue_Item, size: f32) {
 		pending_set(s, Reveal_Playing{})
 	}
 	ui.tooltip(sig, "Show in list")
-	cover_art(s, .Album, item.cover, u32(s.playback.index) * 2654435761 >> 7, size, ui.px(size), radius = RADIUS, texture_size = PLAYER_COVER)
+	// A fake track keeps its row's colour when the queue changes.
+	seed := item.row if s.playback.fake else s.playback.index
+	cover_art(s, .Album, item.cover, u32(seed) * 2654435761 >> 7, size, ui.px(size), radius = RADIUS, texture_size = PLAYER_COVER)
 	// Over the cover, which hides the button's own highlight and ring.
 	ui.set_next_radius(RADIUS)
 	ui.set_next_background({1, 1, 1, 0.12 * max(b.hot_t, b.active_t)})

@@ -28,8 +28,14 @@
 	<string>public.app-category.music</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>@MACOS_MIN@</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_tidalfast._tcp</string>
+	</array>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>TIDALfast looks for TIDALfast servers on your network to play music on them.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

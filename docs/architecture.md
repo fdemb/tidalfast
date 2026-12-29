@@ -16,6 +16,8 @@ src/tidal/        the TIDAL API library (package `tidal`)
 src/audio/        decoding, playback, CoreAudio and PipeWire device control
 src/playback/     the play queue's engine on top of src/audio, shared by the app and a headless server
 src/server/       tidalfast-server, the headless player other devices control (docs/server.md); cmd/ has its main
+src/remote/       the client of tidalfast-server's protocol, for the app (docs/devices.md)
+src/discovery/    finds and announces servers over mDNS, per OS (docs/devices.md)
 src/jobs/         bounded priority queues between the UI thread and the workers, plain data
 src/cover/        cover art sizes, decoding on a worker, and the texture cache
 src/cacert/       where libcurl finds CA certificates on Linux when its built-in path is missing

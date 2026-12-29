@@ -5,6 +5,7 @@ package main
 import "core:c/libc"
 import "core:fmt"
 import "core:log"
+import "core:math/rand"
 import "core:net"
 import "core:os"
 import "core:path/filepath"
@@ -13,10 +14,12 @@ import "core:strings"
 import "core:sync"
 
 import server ".."
+import "../../discovery"
 import "../../tidal"
 
 USAGE :: `usage: tidalfast-server login [-state=DIR]
-       tidalfast-server run [-name=NAME] [-listen=ADDR:PORT] [-state=DIR] [-volume=0..1] [-fake] [-null]
+       tidalfast-server run [-name=NAME] [-listen=ADDR:PORT] [-state=DIR] [-volume=0..1]
+                           [-no-announce] [-fake] [-null]
 
 login   logs in to TIDAL in a browser on any device and keeps the login in
         DIR/session.json, readable only by you
@@ -26,6 +29,8 @@ run     plays what TIDALfast on another device sends it
           for the whole network. Anyone who reaches the port can control
           playback, though no login ever goes over it
 -name     what TIDALfast shows for this server, the host name by default
+-no-announce  don't make the server known on the network over mDNS. One that
+          listens on 127.0.0.1 never does
 -state    where the login is kept (default: ` + "$XDG_STATE_HOME/tidalfast-server" + `)
 -fake     play sine tones for any track, without a login
 -null     play to a silent device that keeps real time`
@@ -43,6 +48,7 @@ Args :: struct {
 	volume:  f32,
 	fake:    bool,
 	null:    bool,
+	quiet:   bool, // -no-announce
 }
 
 main :: proc() {
@@ -90,6 +96,8 @@ parse_args :: proc(list: []string) -> (a: Args, ok: bool) {
 			a.fake = true
 		case "null":
 			a.null = true
+		case "no-announce":
+			a.quiet = true
 		case:
 			return {}, false
 		}
@@ -170,13 +178,41 @@ open_session :: proc(a: ^Args) -> (s: ^tidal.Session, ok: bool) {
 	return s, true
 }
 
+make_state_dir :: proc(a: ^Args) -> os.Error {
+	err := os.make_directory_all(a.state, {.Read_User, .Write_User, .Execute_User})
+	return nil if err == .Exist else err
+}
+
+ID_LEN :: 16
+
+// server_id is what TIDALfast knows this server by when its name or address
+// changes. It's made on the first run and kept in DIR/server-id.
+server_id :: proc(a: ^Args) -> string {
+	path := join({a.state, "server-id"})
+	if data, err := os.read_entire_file(path, context.temp_allocator); err == nil {
+		id := strings.trim_space(string(data))
+		if len(id) == ID_LEN && strings.trim_left(id, "0123456789abcdef") == "" {
+			return id
+		}
+	}
+	id := fmt.tprintf("%016x", rand.uint64())
+	err := make_state_dir(a)
+	if err == nil {
+		err = os.write_entire_file(path, transmute([]u8)id)
+	}
+	if err != nil {
+		log.warnf("server: couldn't write %s (%v), so its id lasts until it stops", path, err)
+	}
+	return id
+}
+
 login :: proc(a: ^Args) -> int {
 	s, ok := open_session(a)
 	if !ok {
 		return 2
 	}
 	defer tidal.session_destroy(s)
-	if err := os.make_directory_all(a.state, {.Read_User, .Write_User, .Execute_User}); err != nil && err != .Exist {
+	if err := make_state_dir(a); err != nil {
 		fmt.eprintfln("tidalfast-server: can't make %s: %v", a.state, err)
 		return 1
 	}
@@ -224,6 +260,9 @@ serve :: proc(a: ^Args) -> int {
 	}
 	opts := server.Options {
 		name        = a.name,
+		id          = server_id(a),
+		announce    = !a.quiet,
+		mdns        = discovery.options_from_env(),
 		listen      = ep,
 		fake        = a.fake,
 		null_output = a.null || os.get_env("TIDALFAST_AUDIO_NULL", context.temp_allocator) != "",

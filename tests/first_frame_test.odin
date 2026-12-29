@@ -31,6 +31,9 @@ first_frames_match_the_next :: proc(t: ^testing.T) {
 	for size in ([][2]f32{{820, 600}, {1100, 760}, {1600, 900}}) {
 		s := library_state(true)
 		defer library_state_free(s)
+		// The settings page has a card for these.
+		s.settings.devices[0] = {app.small("Kitchen"), app.small("192.168.1.20:7700"), {}}
+		s.settings.device_count = 1
 		load_fallbacks(&fonts, s.rows)
 		// Past the first second, which a new view's floating scrollbar
 		// takes as having just scrolled.

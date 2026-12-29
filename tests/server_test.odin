@@ -20,13 +20,11 @@ import "../src/tidal"
 // port, and the test talks to it over TCP as TIDALfast on another device
 // would.
 
-@(private = "file")
 Running :: struct {
 	srv:    ^server.Server,
 	thread: ^thread.Thread,
 }
 
-@(private = "file")
 server_start :: proc(opts: server.Options) -> (r: Running, ok: bool) {
 	opts := opts
 	if opts.listen.address == nil {
@@ -45,7 +43,6 @@ server_start :: proc(opts: server.Options) -> (r: Running, ok: bool) {
 	return r, true
 }
 
-@(private = "file")
 server_end :: proc(r: ^Running) {
 	server.stop(r.srv)
 	thread.join(r.thread)

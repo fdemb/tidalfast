@@ -23,6 +23,7 @@ Error_Source :: enum u8 {
 	List,
 	Search,
 	Add,
+	Device, // Remote.error: another device to play on
 	Data, // Data.message: the sidebar, following, settings, the Keychain
 }
 
@@ -40,6 +41,9 @@ Toast :: struct {
 // most pressing first.
 current_error :: proc(s: ^State) -> (source: Error_Source, text: string) {
 	d := &s.data
+	if s.remote.error.len > 0 {
+		return .Device, small_str(&s.remote.error)
+	}
 	if !d.fake && d.session != nil {
 		if wait := tidal.backoff_remaining(d.session); wait > 0 {
 			return .Rate_Limit, fmt.tprintf("TIDAL asked us to slow down. Trying again in %d s.", int(wait + 0.5))

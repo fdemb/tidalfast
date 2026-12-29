@@ -17,22 +17,29 @@ If TIDAL can't be reached when `run` starts, as on a machine that boots before i
 
 `run` flags:
 
-- `-listen=ADDR:PORT`: 127.0.0.1:7700 by default. Pass 0.0.0.0:7700 for other devices to reach it. Until pairing exists, anyone who reaches the port can control playback, though no login ever goes over it.
+- `-listen=ADDR:PORT`: 127.0.0.1:7700 by default. Pass 0.0.0.0:7700 for other devices to reach it. Until pairing exists there's no authentication or encryption: anyone who reaches the port can control playback and see what plays, though no login ever goes over it. Use it only on a network you trust.
 - `-name=NAME`: what TIDALfast shows for it. By default `TIDALFAST_SERVER_NAME`, `COMPUTERNAME`, `HOSTNAME`, then `/etc/hostname` on Linux.
+- `-no-announce`: don't tell the network about the server over mDNS (below).
 - `-volume=0..1`: the starting volume, 1 by default.
 - `-fake`: sine tones for any track id, without a login.
 - `-null`: play to the null device, which keeps real time and reaches no speaker. `TIDALFAST_AUDIO_NULL=1` does the same, and `TIDALFAST_AUDIO_CAPTURE` records what reaches the device, as for the app.
 - `-api=URL`: debug builds only, and only a URL on this machine: send every request and the login to `tests/mock_tidal`.
 
+`run` keeps a random id in `server-id` in the state folder. The app knows the server by it when its name or address changes.
+
 SIGINT and SIGTERM stop it cleanly. The output is the system's default, through its mixer. Bit-perfect output isn't offered yet.
+
+## Announcing
+
+A server that listens on an address other devices can reach announces itself as `_tidalfast._tcp`, with its name, port, protocol version and id, so the app's device menu shows it. It takes the announcement back when it stops. One that listens on 127.0.0.1, the default, announces nothing, and nor does one run with `-no-announce`. So a server for the other devices at home needs `-listen=0.0.0.0:7700`. An announcement that fails only logs a warning, and the app can still add the server by address. [Devices](devices.md#finding-servers) has how the search works on each OS.
 
 ## Protocol
 
-One JSON object per line over TCP, both ways, described in full at the top of `src/server/protocol.odin`. A client's first line has to be `{"cmd":"hello","protocol":1}`. Anything else gets an `error` line and the connection is closed. That keeps web pages out: a page can make a browser on the same machine send an HTTP request to a loopback port, with commands as its body. A client then sends `play` with the whole queue (TIDAL ids with the title, artist, album, cover and length it shows), the index to start at, the position and whether to start paused. Then `pause`, `resume`, `toggle`, `next`, `previous`, `seek`, `volume`, `shuffle`, `repeat` and `stop`. The server sends a `hello` naming itself as soon as a client connects. Once the client has said hello it gets a `status`, and another when what the server plays changes: the state, the current item and its track, the position, the length, the volume, shuffle and repeat, and the message for a track that didn't play.
+One JSON object per line over TCP, both ways, described in full at the top of `src/server/protocol.odin`. A client's first line has to be `{"cmd":"hello","protocol":1}`. Anything else gets an `error` line and the connection is closed. That keeps web pages out: a page can make a browser on the same machine send an HTTP request to a loopback port, with commands as its body. A client then sends `play` with the whole queue (TIDAL ids with the title, artists, album, cover and length it shows), the index to start at, the position and whether to start paused. A client that moves a queue that's already shuffled also sends its play order. Then `pause`, `resume`, `toggle`, `next`, `previous`, `seek`, `volume`, `shuffle`, `repeat` and `stop`. The server sends a `hello` with its name and id as soon as a client connects. Once the client has said hello it gets a `status`, and another when what the server plays changes: the state, the current item and its track, the position, the length, the volume, shuffle and repeat, and the message for a track that didn't play.
 
 A status carries the position when it was sent and `advancing`, true while the track's audio reaches the device. A client moves its progress bar on by itself from when the status arrived, so no status goes out only because time passed and an idle server sleeps. When a track is playing and doesn't advance, `waiting` says why in one of a few fixed texts: the server is asking TIDAL for the stream, TIDAL can't be reached, has a fault or asked it to slow down, the login couldn't be renewed, or the audio hasn't arrived. After the audio has run dry, `advancing` stays false until it has played for a second without a gap (`STARVED_HOLD`), so a network slower than the stream brings a status or two a second and not one for each gap.
 
-A line that isn't a command, or has a field missing, of the wrong type or out of range, changes nothing and gets an `error` line back. It says what was wrong in the server's own words and never repeats the line. A command can have an `id`. Its error then has the same id, and if it worked the client gets an `ok` with it. A line over 16 MB closes the connection. A slow client gets only the latest status, and one that takes nothing for 2 s is closed.
+A line that isn't a command, or has a field missing, of the wrong type or out of range, changes nothing and gets an `error` line back. It says what was wrong in the server's own words and never repeats the line. A command can have an `id`. Its error then has the same id, and if it worked the client gets an `ok` with it. A status always follows the `ok`, even when nothing changed, so a client that shows a command's result at once can ignore the statuses that come before the `ok`. A line over 16 MB closes the connection. A slow client gets only the latest status, and one that takes nothing for 2 s is closed.
 
 ### The queue
 
@@ -70,10 +77,8 @@ To try the whole binary, start `tests/mock_tidal`, run `tidalfast-server login -
 
 ## Not done yet
 
-- Discovery over mDNS (`_tidalfast._tcp`), and adding a server by address in the app.
-- Pairing, so only paired devices can control the server, and handing it the app's login. It has to come before discovery, which would show an open server to the whole network.
+- Pairing and encryption, so only paired devices can control the server, and handing it the app's login. Until then a server on 0.0.0.0 is open to its whole network, and announces itself there unless it has `-no-announce`.
 - Moving items within the queue. Removing and inserting them does it for any but the current track.
 - A download that breaks off halfway for longer than the player's own retries still ends the track and moves on to the next.
 - A login TIDAL has revoked fails every track in the queue in turn.
-- The app's device picker and moving playback between devices.
 - Bit-perfect output, an ALSA output for systems without PipeWire, and a systemd unit.

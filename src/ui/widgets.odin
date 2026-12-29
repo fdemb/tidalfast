@@ -496,8 +496,9 @@ menu :: proc(id: string, width: f32 = 220) -> bool {
 
 // menu_item is a line of a menu, with icon, one of text's .Icon ones, before
 // its label. One that's off is dim and takes no input. checked gives it a
-// check mark at its end while true, for a setting the item switches.
-menu_item :: proc(id: string, icon := "", enabled := true, checked: Maybe(bool) = nil) -> Signal {
+// check mark at its end while true, for a setting the item switches. note is
+// a word in grey before that.
+menu_item :: proc(id: string, icon := "", enabled := true, checked: Maybe(bool) = nil, note := "") -> Signal {
 	u := ctx
 	flags := Box_Flags{.Clickable, .Focusable, .Draw_Hot_Effects, .Focus_Is_Hot, .No_Focus_Ring, .Instant_Hover}
 	if !u.menu_open || !enabled {
@@ -508,7 +509,7 @@ menu_item :: proc(id: string, icon := "", enabled := true, checked: Maybe(bool) 
 	b := box_make(id, flags, fill(), px(MENU_ITEM_H))
 	b.opacity = 1 if enabled else 0.35
 	on, checks := checked.?
-	accessible(b, .Menu_Item, b.label, ("On" if on else "Off") if checks else "")
+	accessible(b, .Menu_Item, b.label, ("On" if on else "Off") if checks else note)
 	{
 		parent(b)
 		spacer(px(MENU_ITEM_PAD))
@@ -521,6 +522,12 @@ menu_item :: proc(id: string, icon := "", enabled := true, checked: Maybe(bool) 
 			spacer(px(10))
 		}
 		label(b.label, fill(), fill())
+		if note != "" {
+			set_next_font_size(12)
+			set_next_text_color({1, 1, 1, 0.45})
+			label(note, text_size(), fill())
+			spacer(px(8))
+		}
 		if checks {
 			set_next_font(.Icon)
 			set_next_font_size(14)

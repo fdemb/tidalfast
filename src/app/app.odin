@@ -49,6 +49,7 @@ State :: struct {
 	volume_tip_until: f64,
 	volume_save_at: f64,
 	playback:     Playback,
+	remote:       Remote, // the other device that plays, if one does
 	search:       Search,
 	pending:      Pending, // what the frame being built asked for, done after it
 	history:      History,

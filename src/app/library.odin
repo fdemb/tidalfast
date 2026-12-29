@@ -277,6 +277,7 @@ draw_library :: proc(s: ^State, w, h: f32) {
 	draw_track_menu(s)
 	draw_item_menu(s)
 	draw_playing_menu(s)
+	draw_device_menus(s)
 	draw_drag_ghost(s)
 	library_shortcuts(s)
 }
@@ -1065,6 +1066,13 @@ draw_track_menu :: proc(s: ^State) {
 		if ui.menu_item("Play", text.ICON_PLAY_BOLD, row_playable(s, i)).clicked {
 			pending_set(s, Play_Row{index = i})
 		}
+		can_queue := row_playable(s, i) && queue_fixed(s)
+		if ui.menu_item("Play next", text.ICON_LIST_PLUS, can_queue).clicked {
+			pending_set(s, Queue_Row{i, true})
+		}
+		if ui.menu_item("Add to queue", text.ICON_QUEUE, can_queue).clicked {
+			pending_set(s, Queue_Row{i, false})
+		}
 		if row == nil {
 			return
 		}
@@ -1114,12 +1122,12 @@ draw_player_bar :: proc(s: ^State, w, h: f32) {
 	ui.box_make("", {.Draw_Background}, ui.fill(), ui.px(1))
 	ui.row("", {}, ui.fill(), ui.fill())
 	// Keep the transport centred until the title needs some of the room
-	// on the right. At 480 pt leave 88 pt for the two icons on the right.
+	// on the right. At 480 pt leave room for the three icons on the right.
 	tight := w < 640
 	pad: f32 = 12 if tight else 18
 	transport := clamp(math.round(w * 0.42), 208, TRANSPORT_MAX)
 	sides := w - 2 * pad - transport
-	title_side := min(max(sides / 2, 184), sides - 88)
+	title_side := min(max(sides / 2, 184), sides - EXTRAS_MIN)
 	title_width := min(title_side - 8, 420)
 	side := sides - title_side
 	ui.spacer(ui.px(pad))
@@ -1166,7 +1174,9 @@ draw_player_bar :: proc(s: ^State, w, h: f32) {
 			} else if k, sig := artist_links(s, item.artist, item.artists, 0, ui.px(18)); sig.clicked {
 				open_artist_of(s, item.artist, item.artists, k, item.row)
 			}
-			if format := track_format(s); format != "" {
+			if draw_device_line(s) {
+				// In place of the format, which the server doesn't say.
+			} else if format := track_format(s); format != "" {
 				ui.text_style(.Regular, 11, QUIET)
 				ui.text_pad(0)
 				if sig := ui.link("###track_format", SECONDARY, ui.px(16), format); sig.clicked {
@@ -1182,6 +1192,8 @@ draw_player_bar :: proc(s: ^State, w, h: f32) {
 			ui.accessible(ui.label(first, ui.fill(), ui.px(16)), .Static_Text, msg)
 			if rest != "" {
 				ui.label(rest, ui.fill(), ui.px(16))
+			} else {
+				draw_device_line(s)
 			}
 		}
 		ui.spacer(ui.fill())
@@ -1197,7 +1209,7 @@ draw_player_bar :: proc(s: ^State, w, h: f32) {
 			ui.text_align(.Center)
 			ui.radius(18)
 			ui.spacer(ui.fill())
-			shuffle := s.settings.shuffle
+			shuffle := playback_shuffle(s)
 			shuffle_sig := toggle_button("shuffle", text.ICON_SHUFFLE, "Shuffle", "On" if shuffle else "Off", shuffle)
 			if shuffle_sig.clicked {
 				playback_set_shuffle(s, !shuffle)
@@ -1224,7 +1236,7 @@ draw_player_bar :: proc(s: ^State, w, h: f32) {
 			}
 			ui.tooltip(next, "Next", NEXT_HINT)
 			ui.spacer(ui.px(gap))
-			repeat := s.settings.repeat
+			repeat := playback_repeat(s)
 			REPEAT_NAMES := [audio.Repeat]string {
 				.Off = "Off",
 				.All = "All",
@@ -1244,6 +1256,10 @@ draw_player_bar :: proc(s: ^State, w, h: f32) {
 			ui.text_pad(TIME_PAD)
 			duration := playback_duration(s)
 			position := playback_position(s)
+			if remote_on(s) && s.remote.advancing && position < duration {
+				// Four times a second, as the local player asks for frames.
+				ui.wake_at(s.ui.time + 0.251 - math.mod(position, 0.25))
+			}
 			// Reserve the same width on both sides, including the minus sign.
 			longest := cat("-", clock(max(duration, position)))
 			counter := ui.px(ui.counter_width(.Regular, 11, longest) + 2 * TIME_PAD)
@@ -1262,11 +1278,16 @@ draw_player_bar :: proc(s: ^State, w, h: f32) {
 		ui.row("extras", {}, ui.px(side), ui.fill())
 		compact := w < VOLUME_INLINE_AT
 		volume_w: f32 = VOLUME_BUTTON if compact else VOLUME_BUTTON + VOLUME_W
-		available := side - volume_w - OUTPUT_GAP
-		output_w := OUTPUT_ICON_W if tight || available < 88 else min(output_width(s), available)
+		gap: f32 = 0 if tight else OUTPUT_GAP
 		ui.spacer(ui.fill())
-		draw_output_button(s, output_w)
-		ui.spacer(ui.px(OUTPUT_GAP))
+		draw_device_button(s, {w - pad, h - status_bar_h(s) - PLAYER_BAR_H - 6})
+		ui.spacer(ui.px(gap))
+		if !remote_on(s) {
+			available := side - volume_w - DEVICE_W - 2 * gap
+			output_w := OUTPUT_ICON_W if tight || available < 88 else min(output_width(s), available)
+			draw_output_button(s, output_w)
+			ui.spacer(ui.px(gap))
+		}
 		draw_volume(s, compact, {w - pad, h - status_bar_h(s) - PLAYER_BAR_H - 6})
 	}
 	ui.spacer(ui.px(pad))
@@ -1277,6 +1298,7 @@ TRANSPORT_MAX :: 580 // includes both counters
 TIME_PAD :: 5
 SLIDER_PAD :: 6 // keep the whole handle inside the hit area at both ends
 OUTPUT_GAP :: 6
+EXTRAS_MIN :: DEVICE_W + OUTPUT_ICON_W + VOLUME_BUTTON
 VOLUME_INLINE_AT :: 900
 VOLUME_BUTTON :: 36
 VOLUME_W :: 104
@@ -1425,23 +1447,23 @@ volume_icon :: proc(volume: f32) -> string {
 
 // step_volume is a press of a volume key.
 step_volume :: proc(s: ^State, step: f32) {
-	if output_on(s) {
+	if volume_bypassed(s) {
 		show_volume_bypass(s)
 		return
 	}
-	playback_set_volume(s, clamp(s.settings.volume + step, 0, 1))
+	playback_set_volume(s, clamp(playback_volume(s) + step, 0, 1))
 }
 
 scroll_volume :: proc(s: ^State, dy: f32) {
 	if dy == 0 {
 		return
 	}
-	level := clamp(s.settings.volume + dy * (0.02 / ui.SCROLL_LINE), 0, 1)
+	level := clamp(playback_volume(s) + dy * (0.02 / ui.SCROLL_LINE), 0, 1)
 	playback_set_volume(s, level, .Scroll)
 }
 
 draw_volume :: proc(s: ^State, compact: bool, anchor: [2]f32) {
-	if output_on(s) {
+	if volume_bypassed(s) {
 		bypassed_volume(s, compact)
 	} else if compact {
 		compact_volume(s, anchor)
@@ -1459,6 +1481,12 @@ draw_volume :: proc(s: ^State, compact: bool, anchor: [2]f32) {
 			ui.wake_at(s.volume_save_at)
 		}
 	}
+}
+
+// volume_bypassed says whether the volume does nothing, as with bit-perfect
+// output on this computer.
+volume_bypassed :: proc(s: ^State) -> bool {
+	return output_on(s) && !remote_on(s)
 }
 
 VOLUME_BYPASS :: "Bit-perfect output bypasses the volume"
@@ -1529,11 +1557,11 @@ compact_volume :: proc(s: ^State, anchor: [2]f32) {
 		ui.label(volume_percent(s), ui.px(40), ui.fill())
 		ui.spacer(ui.px(ui.MENU_ITEM_PAD))
 	}
-	b.label = volume_icon(s.settings.volume)
+	b.label = volume_icon(playback_volume(s))
 }
 
 volume_percent :: proc(s: ^State) -> string {
-	return cat(num(int(math.round(s.settings.volume * 100))), "%")
+	return cat(num(int(math.round(playback_volume(s) * 100))), "%")
 }
 
 volume_tip :: proc(s: ^State, anchor: ^ui.Box, held := false) -> bool {
@@ -1549,15 +1577,19 @@ volume_tip :: proc(s: ^State, anchor: ^ui.Box, held := false) -> bool {
 
 volume_controls :: proc(s: ^State, side, width: f32) {
 	ui.radius(side / 2)
-	muted := s.settings.volume == 0
+	muted := playback_volume(s) == 0
 	name := "Unmute" if muted else "Mute"
 	icon, button := icon_button("mute", "", .Icon, name, SECONDARY, 1, side, {.Focusable, .Scroll_Adjust}, 17)
 	if button.clicked {
 		if muted {
-			level := s.volume_before_mute
+			level := s.remote.volume_unmute if remote_on(s) else s.volume_before_mute
 			playback_set_volume(s, level if level > 0 else VOLUME_DEFAULT)
 		} else {
-			s.volume_before_mute = s.settings.volume
+			if remote_on(s) {
+				s.remote.volume_unmute = playback_volume(s)
+			} else {
+				s.volume_before_mute = s.settings.volume
+			}
 			playback_set_volume(s, 0)
 		}
 		ui.data_changed()
@@ -1574,9 +1606,9 @@ volume_controls :: proc(s: ^State, side, width: f32) {
 	if !volume_tip(s, slider, sig.held) {
 		ui.tooltip(button, name)
 	}
-	icon.label = volume_icon(s.settings.volume)
+	icon.label = volume_icon(playback_volume(s))
 	ui.accessible(slider, .Slider, "Volume", volume_percent(s))
-	draw_slider(slider, s.settings.volume, true)
+	draw_slider(slider, playback_volume(s), true)
 }
 
 play :: proc(s: ^State, i: int) {
@@ -1616,7 +1648,7 @@ play_ordered :: proc(s: ^State, p: Play_Row) -> bool {
 	if !row_playable(s, i) {
 		return false
 	}
-	if p.order != .Keep && s.settings.shuffle != (p.order == .Shuffled) {
+	if p.order != .Keep && playback_shuffle(s) != (p.order == .Shuffled) {
 		playback_set_shuffle(s, p.order == .Shuffled)
 	}
 	play(s, i)
@@ -1678,6 +1710,8 @@ Pending :: union {
 	Search_Now,
 	Close_Search,
 	Play_Row,
+	Queue_Row,
+	Queue_Remove,
 	Reveal_Playing,
 	Go_Back,
 	Go_Forward,
@@ -1706,6 +1740,16 @@ Play_Row :: struct {
 	index: int,
 	order: Play_Order,
 }
+
+// Queue_Row adds row index of the open list to the queue, to play next or
+// at the end.
+Queue_Row :: struct {
+	index: int,
+	next:  bool,
+}
+
+// Queue_Remove takes the playing track out of the queue.
+Queue_Remove :: struct {}
 
 Go_Back :: struct {}
 Go_Forward :: struct {}
@@ -1788,7 +1832,7 @@ play_when_ready :: proc(s: ^State) -> bool {
 	lib.play_waiting = false
 	order := lib.play_order
 	if order == .Keep {
-		order = .Shuffled if s.settings.shuffle else .In_Order
+		order = .Shuffled if playback_shuffle(s) else .In_Order
 	}
 	return play_ordered(s, {order = order})
 }
@@ -1854,6 +1898,10 @@ apply_pending :: proc(s: ^State) -> bool {
 		if !play_ordered(s, p) {
 			return false
 		}
+	case Queue_Row:
+		playback_queue_row(s, p.index, p.next)
+	case Queue_Remove:
+		playback_queue_remove(s)
 	case Reveal_Playing:
 		if !reveal_playing(s) {
 			return false
@@ -2070,12 +2118,22 @@ status_bar_text :: proc(s: ^State) -> string {
 		pb := &s.playback
 		state := "Playing"
 		switch {
+		case remote_on(s):
+			#partial switch s.remote.state {
+			case .Paused:
+				state = "Paused"
+			case .Ended:
+				state = "Ended"
+			}
 		case pb.status.state == .Ended && pb.status.serial == pb.cur.serial:
 			state = "Ended"
 		case pb.paused:
 			state = "Paused"
 		}
 		playing = fmt.tprintf("%s %s by %s", state, item.title, item.artist)
+	}
+	if line, _, _ := remote_line(s); line != "" {
+		playing = fmt.tprintf("%s · %s", playing, line)
 	}
 	if status := status_text(s); status != "" {
 		return fmt.tprintf("%s · %s", playing, status)

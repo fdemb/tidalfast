@@ -101,6 +101,11 @@ ICON_SCISSORS :: "\ueae0" // Icon
 ICON_COPY :: "\ue1ca" // Icon
 ICON_CLIPBOARD :: "\ue198" // Icon
 ICON_SELECT_ALL :: "\ue746" // Icon
+ICON_DEVICES :: "\ueba4" // Icon
+ICON_LAPTOP :: "\ue586" // Icon
+ICON_QUEUE :: "\ue6ac" // Icon
+ICON_LIST_PLUS :: "\ue2f8" // Icon
+ICON_MINUS_CIRCLE :: "\ue32c" // Icon
 
 MAX_FACES :: 32 // also kb_text_shape's font stack limit
 FALLBACK_CAPACITY :: 256 // to start with; it doubles when three quarters full

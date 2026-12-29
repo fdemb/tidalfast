@@ -228,6 +228,9 @@ open_playing_menu :: proc(s: ^State) {
 // the queue from the ones before.
 @(private = "file")
 playing_menu_key :: proc(s: ^State) -> [2]int {
+	if remote_on(s) {
+		return {int(s.remote.track), -2} // the queue's index comes and goes there
+	}
 	return {int(s.playback.queue_gen), s.playback.index}
 }
 
@@ -246,6 +249,9 @@ draw_playing_menu :: proc(s: ^State) {
 		ui.text_style(.Regular, 13, TEXT)
 		if ui.menu_item("Show in list", text.ICON_PLAYLIST).clicked {
 			pending_set(s, Reveal_Playing{})
+		}
+		if ui.menu_item("Remove from queue", text.ICON_MINUS_CIRCLE, queue_fixed(s)).clicked {
+			pending_set(s, Queue_Remove{})
 		}
 		track := playing_track(s)
 		like_item(s, track)
@@ -269,6 +275,8 @@ playing_track :: proc(s: ^State) -> i64 {
 	switch {
 	case item == nil:
 		return 0
+	case remote_on(s) && !pb.fake:
+		return s.remote.track
 	case pb.fake:
 		return i64(item.row)
 	case pb.index < len(pb.entries):

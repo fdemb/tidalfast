@@ -122,9 +122,15 @@ playback_start :: proc(s: ^State, shell: ^platform.Shell) {
 playback_shutdown :: proc(s: ^State) {
 	pb := &s.playback
 	if pb.player != nil && pb.index >= 0 && disk_on(&s.data) {
-		pb.status = audio.status(pb.player)
+		if remote_on(s) {
+			remote_position_file(s)
+		} else {
+			pb.status = audio.status(pb.player)
+		}
 		queue_write_now(&s.data, queue_file(pb, context.temp_allocator))
 	}
+	remote_close(s)
+	devices_stop(s)
 	audio.destroy(pb.player)
 	pb.player = nil
 	// destroy put the device back.
@@ -148,7 +154,6 @@ playback_shutdown :: proc(s: ^State) {
 // engine is the queue's engine, its hooks pointing at s and its shuffle
 // and repeat the settings'. Every call into src/playback goes through it,
 // since the tests make a State without playback_start.
-@(private = "file")
 engine :: proc(s: ^State) -> ^playback.Engine {
 	e := &s.playback.engine
 	e.hooks = {user = s, want = playback_want, title = playback_title}
@@ -200,7 +205,6 @@ artwork_follow :: proc(s: ^State) {
 
 // queue_snapshot copies v, the open list or the one the queue follows,
 // into the queue. The fake data has only the open list.
-@(private = "file")
 queue_snapshot :: proc(s: ^State, v: ^Track_View) {
 	pb := &s.playback
 	n := view_count(s) if s.data.fake else v.count
@@ -270,7 +274,6 @@ queue_len :: proc(s: []$T, n: int) -> []T {
 
 // queue_reset makes a new, empty queue of n items, and returns its
 // arena's allocator.
-@(private = "file")
 queue_reset :: proc(pb: ^Playback, n: int) -> runtime.Allocator {
 	if pb.has_arena {
 		vmem.arena_destroy(&pb.arena)
@@ -286,7 +289,6 @@ queue_reset :: proc(pb: ^Playback, n: int) -> runtime.Allocator {
 }
 
 // queue_fill makes queue item i row, its strings copied with a.
-@(private = "file")
 queue_fill :: proc(pb: ^Playback, i: int, row: ^Row, a: runtime.Allocator) {
 	pb.items[i] = {
 		title    = strings.clone(row.title, a),
@@ -307,6 +309,10 @@ playback_play_row :: proc(s: ^State, i: int) {
 	if !row_playable(s, i) {
 		return
 	}
+	if remote_on(s) {
+		remote_play_row(s, i)
+		return
+	}
 	queue_snapshot(s, &s.data.view)
 	s.playback.list_key = list_key(s)
 	s.playback.origin = queue_origin(s, i)
@@ -316,10 +322,120 @@ playback_play_row :: proc(s: ^State, i: int) {
 	playback.start(e, i)
 }
 
+// queue_fixed says whether the queue can be edited: something is in it, and
+// the list it came from isn't still loading into it.
+queue_fixed :: proc(s: ^State) -> bool {
+	if playback_item(s) == nil {
+		return false
+	}
+	if remote_on(s) {
+		return s.remote.online && !s.remote.following
+	}
+	v := queue_list(&s.data)
+	return s.playback.fake || v == nil || !view_filling(v)
+}
+
+// playback_queue_row adds row i of the open list to the queue, right after
+// the current track or at the end.
+playback_queue_row :: proc(s: ^State, i: int, next: bool) {
+	pb := &s.playback
+	if !queue_fixed(s) || !row_playable(s, i) {
+		return
+	}
+	if remote_on(s) {
+		remote_queue_add(s, i, next)
+		return
+	}
+	n := len(pb.entries)
+	at := pb.index + 1 if next else n
+	moved := make([]int, n, context.temp_allocator)
+	for &m, k in moved {
+		m = k if k < at else k + 1
+	}
+	queue_rebuild(s, moved, n + 1, view_row(s, i), fake_row_index(s, i), at, next)
+}
+
+// playback_queue_remove takes the current track out of the queue. The one
+// after it plays.
+playback_queue_remove :: proc(s: ^State) {
+	pb := &s.playback
+	if !queue_fixed(s) {
+		return
+	}
+	if remote_on(s) {
+		remote_queue_remove(s, pb.index)
+		return
+	}
+	n := len(pb.entries)
+	if n == 1 {
+		playback_stop(s)
+		return
+	}
+	moved := make([]int, n, context.temp_allocator)
+	for &m, k in moved {
+		m = k if k < pb.index else k - 1
+	}
+	moved[pb.index] = -1
+	queue_rebuild(s, moved, n - 1, nil, 0, n - 1, false)
+}
+
+// queue_rebuild makes the queue one of n items, each going where moved says,
+// with row, if it isn't nil, new at place at. The queue stops following its
+// list, and still counts as that list's.
+@(private = "file")
+queue_rebuild :: proc(s: ^State, moved: []int, n: int, row: ^Row, fake_row, at: int, play_next: bool) {
+	pb := &s.playback
+	e := engine(s)
+	arena: vmem.Arena
+	if vmem.arena_init_growing(&arena) != nil {
+		return
+	}
+	a := vmem.arena_allocator(&arena)
+	items := make([]Queue_Item, n, a)
+	entries := make([]audio.Queue_Entry, n, a)
+	order := make([]int, n, a)
+	fake_id: i64
+	for m, i in moved {
+		fake_id = min(fake_id, pb.entries[i].id)
+		if m < 0 {
+			continue
+		}
+		it := pb.items[i]
+		it.title, it.artist = strings.clone(it.title, a), strings.clone(it.artist, a)
+		it.album, it.cover = strings.clone(it.album, a), strings.clone(it.cover, a)
+		it.artists = slice.clone(it.artists, a)
+		items[m], entries[m] = it, pb.entries[i]
+	}
+	old := pb.arena
+	pb.arena = arena
+	pb.items = items
+	added := 0
+	if row != nil {
+		added = 1
+		// queue_fill writes to the engine's entries, which it still needs.
+		was := pb.entries
+		pb.entries = entries
+		queue_fill(pb, at, row, vmem.arena_allocator(&pb.arena))
+		pb.entries = was
+		if pb.fake {
+			items[at].row = fake_row
+			entries[at].id = fake_id - 1
+		}
+	}
+	left := playback.queue_edit(e, entries, order, moved, at, added, play_next)
+	vmem.arena_destroy(&old)
+	pb.capacity, pb.loaded = n, n
+	s.data.queue_view = view_gen(&s.data)
+	if !left {
+		playback_stop(s)
+	}
+}
+
 // playback_stop stops the player and forgets the queue and Now Playing,
 // as at start. The player and its settings stay.
 playback_stop :: proc(s: ^State) {
 	pb := &s.playback
+	remote_close(s)
 	playback.reset(engine(s))
 	artwork_free(&pb.art)
 	artwork_free(&pb.next_art)
@@ -345,14 +461,20 @@ playback_stop :: proc(s: ^State) {
 @(private = "file")
 request_artwork :: proc(s: ^State, t: ^playback.Track) {
 	pb := &s.playback
+	artwork_push(s, t, &pb.items[t.item])
+}
+
+// artwork_push asks for item's cover, for track t.
+artwork_push :: proc(s: ^State, t: ^playback.Track, item: ^Queue_Item) {
+	pb := &s.playback
 	if pb.fake {
 		fake_artwork(pb, t)
 		return
 	}
-	if pb.items[t.item].cover == "" {
+	if item.cover == "" {
 		return
 	}
-	image := Image_Job{id = small(pb.items[t.item].cover), size = ARTWORK_SIZE, fetch = ARTWORK_SIZE}
+	image := Image_Job{id = small(item.cover), size = ARTWORK_SIZE, fetch = ARTWORK_SIZE}
 	push_job(&s.data, {payload = Artwork_Job{serial = t.serial, image = image}}, PRIORITY_COVER)
 }
 
@@ -411,16 +533,42 @@ stream_result :: proc(s: ^State, res: ^Result, job: Stream_Job) {
 }
 
 playback_next :: proc(s: ^State) {
+	if remote_on(s) {
+		remote_command(s, "next")
+		return
+	}
 	playback.next(engine(s))
 }
 
 playback_previous :: proc(s: ^State) {
+	if remote_on(s) {
+		remote_command(s, "previous")
+		return
+	}
 	playback.previous(engine(s))
+}
+
+// playback_shuffle, playback_repeat and playback_volume are the settings of
+// the device that plays.
+playback_shuffle :: proc(s: ^State) -> bool {
+	return s.remote.shuffle if remote_on(s) else s.settings.shuffle
+}
+
+playback_repeat :: proc(s: ^State) -> audio.Repeat {
+	return s.remote.repeat if remote_on(s) else s.settings.repeat
+}
+
+playback_volume :: proc(s: ^State) -> f32 {
+	return s.remote.volume if remote_on(s) else s.settings.volume
 }
 
 // playback_set_shuffle turns shuffle on or off. Turning it on shuffles
 // what's after the current track; off goes back to list order from it.
 playback_set_shuffle :: proc(s: ^State, on: bool) {
+	if remote_on(s) {
+		remote_set_shuffle(s, on)
+		return
+	}
 	s.settings.shuffle = on
 	settings_queue(&s.data, settings_to_save(s))
 	if e := engine(s); e.index >= 0 {
@@ -430,6 +578,10 @@ playback_set_shuffle :: proc(s: ^State, on: bool) {
 }
 
 playback_set_repeat :: proc(s: ^State, repeat: audio.Repeat) {
+	if remote_on(s) {
+		remote_set_repeat(s, repeat)
+		return
+	}
 	s.settings.repeat = repeat
 	settings_queue(&s.data, settings_to_save(s))
 	playback.drop_next(engine(s))
@@ -446,15 +598,23 @@ playback_toggle :: proc(s: ^State) {
 // it again from the top.
 playback_set_paused :: proc(s: ^State, paused: bool) {
 	pb := &s.playback
-	if !paused && (pb.index < 0 || pb.cur.serial == 0) {
+	if !paused && (s.remote.state == .Stopped if remote_on(s) else pb.index < 0 || pb.cur.serial == 0) {
 		sel := s.library.selected
 		playback_play_row(s, sel if sel >= 0 else 0)
+		return
+	}
+	if remote_on(s) {
+		remote_set_paused(s, paused)
 		return
 	}
 	playback.set_paused(engine(s), paused)
 }
 
 playback_seek :: proc(s: ^State, seconds: f64) {
+	if remote_on(s) {
+		remote_seek(s, seconds)
+		return
+	}
 	playback.seek(engine(s), seconds)
 }
 
@@ -462,8 +622,15 @@ Volume_Change :: enum {Drag, Scroll, Commit}
 
 playback_set_volume :: proc(s: ^State, v: f32, change := Volume_Change.Commit) {
 	pb := &s.playback
-	s.settings.volume = v
 	s.volume_tip_until = s.ui.time + 0.8 if change != .Drag && !s.ui.menu_open else 0
+	if remote_on(s) {
+		remote_set_volume(s, v)
+		if v > 0 && change != .Drag {
+			s.remote.volume_unmute = v
+		}
+		return
+	}
+	s.settings.volume = v
 	if pb.player != nil && v != pb.volume_sent {
 		audio.set_volume(pb.player, v)
 		pb.volume_sent = v
@@ -491,6 +658,9 @@ playback_position :: proc(s: ^State) -> f64 {
 	if s.playback.dragging {
 		return s.playback.drag_seconds
 	}
+	if remote_on(s) {
+		return remote_position(s)
+	}
 	return playback.position(&s.playback.engine)
 }
 
@@ -498,6 +668,9 @@ playback_position :: proc(s: ^State) -> f64 {
 // once the player knows it, else what TIDAL said.
 playback_duration :: proc(s: ^State) -> f64 {
 	pb := &s.playback
+	if remote_on(s) && s.remote.duration > 0 {
+		return s.remote.duration
+	}
 	if d := playback.file_duration(&pb.engine); d > 0 {
 		return d
 	}
@@ -509,6 +682,9 @@ playback_duration :: proc(s: ^State) -> f64 {
 
 playback_item :: proc(s: ^State) -> ^Queue_Item {
 	pb := &s.playback
+	if remote_on(s) {
+		return remote_item(s)
+	}
 	if pb.index < 0 || pb.index >= len(pb.items) {
 		return nil
 	}
@@ -516,6 +692,9 @@ playback_item :: proc(s: ^State) -> ^Queue_Item {
 }
 
 playback_playing :: proc(s: ^State) -> bool {
+	if remote_on(s) {
+		return s.remote.state == .Playing
+	}
 	return playback.playing(&s.playback.engine)
 }
 
@@ -556,17 +735,21 @@ playback_observe :: proc(s: ^State, status: audio.Status) {
 		s.settings.device = status.change
 		settings_queue(&s.data, settings_to_save(s))
 	}
-	playback.observe(engine(s), status)
+	if !remote_on(s) {
+		playback.observe(engine(s), status)
+	}
 	artwork_follow(s)
 }
 
-// playback_update runs once a frame after data_update: media commands,
-// the player's status, the queue moving on, and Now Playing.
+// playback_update runs once a frame after data_update: news from another
+// device, media commands, the player's status, the queue moving on, and Now
+// Playing.
 playback_update :: proc(s: ^State, events: []platform.Event) {
 	pb := &s.playback
 	if pb.player == nil {
 		return
 	}
+	remote_update(s)
 	playback_media(s, events)
 	playback_observe(s, audio.status(pb.player))
 
@@ -574,13 +757,17 @@ playback_update :: proc(s: ^State, events: []platform.Event) {
 	// not the list is still open. A page that came back short moves the
 	// rows after it up, and the queue's tracks with them.
 	d := &s.data
-	if v := queue_list(d); !pb.fake && pb.index >= 0 && v != nil && (pb.loaded != v.loaded_rows || pb.moved != v.moved) {
+	if v := queue_list(d); !remote_on(s) && !pb.fake && pb.index >= 0 && v != nil && (pb.loaded != v.loaded_rows || pb.moved != v.moved) {
 		e := engine(s)
 		played := playback.order_played(e)
 		queue_follow(s, v)
 		playback.queue_moved(e, played)
 	}
-	if q := &d.queued; q.source != .None && (q.gen != d.queue_view || !view_loading(q) && q.in_flight == 0 && (pb.index < 0 || pb.loaded == q.loaded_rows)) {
+	caught_up := pb.index < 0 || pb.loaded == d.queued.loaded_rows
+	if remote_on(s) {
+		caught_up = !s.remote.following
+	}
+	if q := &d.queued; q.source != .None && (q.gen != d.queue_view || !view_loading(q) && q.in_flight == 0 && caught_up) {
 		queued_drop(d)
 	}
 	artwork_follow(s)
@@ -664,7 +851,7 @@ playing_row :: proc(s: ^State) -> int {
 		return -1
 	}
 	if pb.fake {
-		return pb.index
+		return fake_playing_row(s)
 	}
 	track := pb.entries[pb.index].id
 	if row := view_row(s, pb.index); row != nil && row.id == track {
@@ -676,6 +863,28 @@ playing_row :: proc(s: ^State) -> int {
 		pb.found_row = -1
 		for i in 0 ..< min(v.count, len(v.loaded)) {
 			if v.loaded[i] && v.rows[i].id == track {
+				pb.found_row = i
+				break
+			}
+		}
+	}
+	return pb.found_row
+}
+
+// fake_playing_row is playing_row for the fake data, whose tracks go by row.
+@(private = "file")
+fake_playing_row :: proc(s: ^State) -> int {
+	pb := &s.playback
+	row := pb.items[pb.index].row
+	n := view_count(s)
+	if pb.index < n && fake_row_index(s, pb.index) == row {
+		return pb.index
+	}
+	if gen := s.library.list_gen; pb.found_track != i64(row) || pb.found_gen != gen || pb.found_count != n {
+		pb.found_track, pb.found_gen, pb.found_count = i64(row), gen, n
+		pb.found_row = -1
+		for i in 0 ..< n {
+			if fake_row_index(s, i) == row {
 				pb.found_row = i
 				break
 			}
@@ -704,7 +913,7 @@ update_now_playing :: proc(s: ^State) {
 	// A seek sends the target when asked for and the real position once
 	// the audio is there.
 	key: u64 = 14695981039346656037
-	for v in ([]u64{pb.cur.serial, u64(state), u64(pb.seek_id), u64(pb.status.seek_id), u64(duration * 10), u64(has_art)}) {
+	for v in ([]u64{pb.cur.serial, u64(state), u64(pb.seek_id), u64(pb.status.seek_id), u64(duration * 10), u64(has_art), s.remote.jumps}) {
 		key = (key ~ v) * 1099511628211
 	}
 	if item == nil {
@@ -750,7 +959,8 @@ update_now_playing :: proc(s: ^State) {
 @(private = "file")
 queue_save :: proc(s: ^State) {
 	pb := &s.playback
-	if pb.fake {
+	// What another device plays is written once, by playback_shutdown.
+	if pb.fake || remote_on(s) {
 		return
 	}
 	d := &s.data
@@ -851,7 +1061,7 @@ queue_head :: proc(pb: ^Playback) -> Queue_Header {
 // starts at once.
 playback_restore :: proc(s: ^State, file: Queue_File_Result) {
 	pb := &s.playback
-	if pb.index >= 0 || s.data.fake || pb.player == nil || len(file.rows) == 0 {
+	if pb.index >= 0 || remote_on(s) || s.data.fake || pb.player == nil || len(file.rows) == 0 {
 		return
 	}
 	head := file.header

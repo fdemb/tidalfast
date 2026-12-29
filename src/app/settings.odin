@@ -2,7 +2,7 @@ package app
 
 // Settings: the volume, shuffle and repeat, bit-perfect output, how lists
 // show their scrollbars, whether the player bar blurs them, whether covers
-// lean under the pointer and, on Linux,
+// lean under the pointer, the other devices to play on and, on Linux,
 // whose title bar the window has and GNOME's button layout. They live in
 // a small JSON file, ~/Library/Application Support/tidalfast/settings.json,
 // or wherever TIDALFAST_SETTINGS points. The fake data has none unless
@@ -49,6 +49,9 @@ Settings :: struct {
 	// GNOME's window button layout as the portal last gave it, for the
 	// window's first frame. nil until it has.
 	button_layout: Maybe(Button_Layout),
+	// The servers played on or added by address, see devices.odin.
+	devices:       [MAX_DEVICES]Device,
+	device_count:  int,
 }
 
 VOLUME_DEFAULT :: 0.7
@@ -140,6 +143,14 @@ Settings_File :: struct {
 	title_bar:     string,
 	still_covers:  bool,
 	button_layout: string `json:"button_layout,omitempty"`,
+	devices:       []Device_File `json:"devices,omitempty"`,
+}
+
+@(private = "file")
+Device_File :: struct {
+	name:    string,
+	address: string,
+	id:      string,
 }
 
 @(private = "file")
@@ -180,6 +191,12 @@ settings_decode_json :: proc(data: []u8) -> (st: Settings, ok: bool) {
 	if f.button_layout != "" {
 		st.button_layout = button_layout_parse(f.button_layout)
 	}
+	for d in f.devices {
+		if address, valid := device_address(d.address); valid && st.device_count < MAX_DEVICES {
+			st.devices[st.device_count] = {small(d.name), address, small(d.id)}
+			st.device_count += 1
+		}
+	}
 	if c, has := f.device_change.?; has && c.rate != 0 && len(c.uid) <= len(st.device.uid) {
 		st.device = {orig_rate = c.orig_rate, orig_format = c.orig_format, rate = c.rate}
 		st.device.uid_len = copy(st.device.uid[:], c.uid)
@@ -208,6 +225,11 @@ settings_save :: proc(path: string, st: Settings) -> bool {
 	}
 	if l, ok := st.button_layout.?; ok {
 		f.button_layout = button_layout_string(l)
+	}
+	st := st
+	f.devices = make([]Device_File, st.device_count, context.temp_allocator)
+	for &d, i in st.devices[:st.device_count] {
+		f.devices[i] = {small_str(&d.name), small_str(&d.address), small_str(&d.id)}
 	}
 	if st.device.rate != 0 {
 		c := st.device

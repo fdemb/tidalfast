@@ -108,6 +108,25 @@ draw_settings :: proc(s: ^State, main_w, view_h: f32) {
 		}
 	}
 
+	if s.settings.device_count > 0 {
+		settings_card("Devices")
+		forget := -1
+		for &dev, i in s.settings.devices[:s.settings.device_count] {
+			if i > 0 {
+				settings_separator()
+			}
+			name := device_name(&dev)
+			settings_row(name, small_str(&dev.address))
+			if settings_button(cat("Forget###forget", num(i)), cat("Forget ", name)) {
+				forget = i
+			}
+		}
+		if forget >= 0 {
+			device_forget(s, forget)
+			ui.data_changed()
+		}
+	}
+
 	if d.account == .Signed_In && !d.fake {
 		settings_card("Account")
 		name := small_str(&d.profile.name)

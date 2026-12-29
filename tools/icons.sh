@@ -47,6 +47,11 @@ bold scissors eae0
 bold copy e1ca
 bold clipboard-text e198
 bold selection-all e746
+bold devices eba4
+bold laptop e586
+bold queue e6ac
+bold list-plus e2f8
+bold minus-circle e32c
 "
 
 for weight in fill bold; do

@@ -737,6 +737,9 @@ process_events :: proc(u: ^State, events: []platform.Event, text_bytes: []u8) {
 // away from a still one.
 @(private)
 menu_hover :: proc(u: ^State, hot: Key) {
+	if focus_takes_text(u) {
+		return // a text field in the menu keeps the typing
+	}
 	item := Key(0)
 	if h, at := find_hit(u, hot); at >= 0 && h.in_menu {
 		item = h.key if .Focusable in h.flags else h.focus_parent

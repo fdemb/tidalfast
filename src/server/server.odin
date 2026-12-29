@@ -28,18 +28,22 @@ import "core:thread"
 import "core:time"
 
 import "../audio"
+import "../discovery"
 import "../jobs"
 import "../playback"
 import "../tidal"
 
 Options :: struct {
 	name:        string, // what clients show for this server
+	id:          string, // stays the same across restarts and names, "" for none
 	listen:      net.Endpoint,
 	session:     ^tidal.Session, // logged in; nil with fake
 	fake:        bool, // sine tones in place of TIDAL's streams
 	null_output: bool, // play to the silent null device
 	volume:      f32,
 	capture:     string, // TIDALFAST_AUDIO_CAPTURE: record what reaches the device
+	announce:    bool, // over mDNS, if listen can be reached from the network
+	mdns:        discovery.Options,
 	// For tests; 0 is PING_EVERY and HELLO_WAIT.
 	ping_every:  time.Duration,
 	hello_wait:  time.Duration,
@@ -64,6 +68,12 @@ Item :: struct {
 	seconds:              int,
 	album_id:             i64,
 	track_num:            int,
+	artists:              []Artist, // the ones artist names, if the client said
+}
+
+Artist :: struct {
+	id:   i64,
+	name: string,
 }
 
 Command_Kind :: enum u8 {
@@ -96,7 +106,8 @@ Command :: struct {
 	socket:   net.TCP_Socket, // Joined
 	peer:     net.Endpoint, // Joined
 	items:    []Item, // Play and Insert, in arena
-	arena:    ^vmem.Arena, // holds items or indexes; the queue takes a Play's over
+	order:    []int, // Play: the play order with shuffle on, or nil, in arena
+	arena:    ^vmem.Arena, // holds items, order or indexes; the queue takes a Play's over
 	index:    int, // Play and Play_Index: the item to start at
 	position: f64, // Play and Seek: seconds
 	paused:   bool, // Play
@@ -123,6 +134,7 @@ Client :: struct {
 	writer:    ^thread.Thread,
 	greeted:   bool, // it said hello, so it gets statuses; the main loop's
 	leaving:   bool, // the main loop is closing it
+	owed:      bool, // it gets a status this step whether or not one changed; the main loop's
 	joined:    time.Tick,
 	heard:     i64, // when it last sent something, a tick's _nsec; atomic
 
@@ -177,6 +189,7 @@ Server :: struct {
 
 	listener:  net.TCP_Socket,
 	acceptor:  ^thread.Thread,
+	announcer: ^discovery.Announcer, // nil if it isn't announced
 	worker:    ^thread.Thread,
 	clients:   [dynamic]^Client, // the main loop's
 	mutex:     sync.Mutex,
@@ -214,6 +227,7 @@ create :: proc(opts: Options) -> (srv: ^Server, err: net.Network_Error) {
 	srv = new(Server)
 	srv.opts = opts
 	srv.opts.name = strings.clone(opts.name)
+	srv.opts.id = strings.clone(opts.id)
 	srv.logger = context.logger
 	srv.listener = listener
 	if ep, e := net.bound_endpoint(listener); e == nil {
@@ -238,6 +252,11 @@ create :: proc(opts: Options) -> (srv: ^Server, err: net.Network_Error) {
 	e.player = audio.create(wake, srv.volume, opts.capture, null_output = opts.null_output)
 	srv.worker = thread.create_and_start_with_poly_data(srv, resolve_main)
 	srv.acceptor = thread.create_and_start_with_poly_data(srv, accept_main)
+	one, reachable := discovery.announced_at(opts.listen.address)
+	// The loopback option is a test's, which listens on 127.0.0.1.
+	if opts.announce && (reachable || opts.mdns.loopback != 0) {
+		srv.announcer = discovery.announce({name = srv.opts.name, id = srv.opts.id, port = srv.port, address = one}, opts.mdns)
+	}
 	return srv, nil
 }
 
@@ -251,6 +270,7 @@ stop :: proc "contextless" (srv: ^Server) {
 // frees srv, after run has returned.
 destroy :: proc(srv: ^Server) {
 	sync.atomic_store(&srv.stopping, true)
+	discovery.announce_stop(srv.announcer)
 	accept_end(srv)
 	thread.join(srv.acceptor)
 	thread.destroy(srv.acceptor)
@@ -295,6 +315,7 @@ destroy :: proc(srv: ^Server) {
 	playback.release(&srv.engine)
 	arena_free(srv.arena)
 	delete(srv.opts.name)
+	delete(srv.opts.id)
 	free(srv)
 }
 
@@ -420,13 +441,17 @@ step :: proc(srv: ^Server) {
 	playback.observe(&srv.engine, audio.status(srv.engine.player))
 	wanted_set(srv)
 	advancing_update(srv)
-	if key := status_key(srv); key != srv.sent_key {
-		srv.sent_key = key
-		line := status_line(srv, context.temp_allocator)
-		for c in srv.clients {
-			if c.greeted {
-				send_status(c, line)
+	key := status_key(srv)
+	changed := key != srv.sent_key
+	srv.sent_key = key
+	line: string
+	for c in srv.clients {
+		if (changed && c.greeted) || c.owed {
+			c.owed = false
+			if line == "" {
+				line = status_line(srv, context.temp_allocator)
 			}
+			send_status(c, line)
 		}
 	}
 }
@@ -482,9 +507,10 @@ answer :: proc(srv: ^Server, cmd: ^Command, problem: string) {
 		send(cmd.client, pong_line(cmd.id, a))
 	case has_id:
 		send(cmd.client, ok_line(id, srv.generation, a))
+		cmd.client.owed = true
 	}
 	if cmd.kind == .Hello {
-		send_status(cmd.client, status_line(srv, a))
+		cmd.client.owed = true
 	}
 }
 
@@ -707,13 +733,16 @@ queue_rebuild :: proc(srv: ^Server, moved: []int, added: []Item, first: int, pla
 	return ""
 }
 
-@(private)
 item_clone :: proc(it: Item, a: runtime.Allocator) -> Item {
 	c := it
 	c.title = strings.clone(it.title, a)
 	c.artist = strings.clone(it.artist, a)
 	c.album = strings.clone(it.album, a)
 	c.cover = strings.clone(it.cover, a)
+	c.artists = slice.clone(it.artists, a)
+	for &artist in c.artists {
+		artist.name = strings.clone(artist.name, a)
+	}
 	return c
 }
 
@@ -742,7 +771,11 @@ queue_take :: proc(srv: ^Server, cmd: ^Command) {
 		e.entries[i] = queue_entry(it)
 	}
 	e.queue_gen += 1
-	playback.reorder(e, {cmd.index})
+	if e.shuffle && cmd.order != nil {
+		copy(e.order, cmd.order)
+	} else {
+		playback.reorder(e, {cmd.index})
+	}
 	// Positions are in samples at the track's rate, which comes with its
 	// stream; stream_resolved scales this one to it.
 	RATE :: 44100
