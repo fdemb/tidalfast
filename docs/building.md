@@ -77,6 +77,7 @@ Environment variables:
 - `TIDALFAST_MDNS_LOOPBACK=port` keeps the search for servers on the loopback interface at that UDP port, on Linux ([Finding servers](devices.md#finding-servers)).
 - `TIDALFAST_NOW_PLAYING_LOG=1` makes the shell print Now Playing after every update, and every remote command it gets. On macOS it's read back from `MPNowPlayingInfoCenter`, and on Windows the shell adds a line read back from the System Media Transport Controls (`shell: smtc:`). On Linux it prints what the app sets; ask the MPRIS server itself with `playerctl` or `dbus-send`.
 - `TIDALFAST_REMOTE_TEST="8:play,12:seek=10,20:pause,24:next"` makes the shell send those remote commands that many seconds after launch, through the same path as the media keys. The commands are `play`, `pause`, `toggle`, `next`, `previous` and `seek=seconds`.
+- `TIDALFAST_REDUCE_MOTION=1` acts as if the system asked for less motion (see [Animation and redraws](ui.md#animation-and-redraws)).
 - `TIDALFAST_SPALL=path` writes a [spall](https://gravitymoth.com/spall/) trace of every frame to `path`.
 - `TIDALFAST_LOG_EVENTS=1` prints every input event.
 - `TIDALFAST_LOG_HTTP=1` logs at debug level: a line per TIDAL request with its method, URL without the query, status, size and time, plus the TIDAL library's other debug lines, such as token refreshes. For each stream it also logs the playback info's quality and format and an outline of the DASH manifest: element and attribute names, value shapes with digits as 9, and only the length of URLs and long values.

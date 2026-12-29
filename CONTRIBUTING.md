@@ -27,7 +27,7 @@ src/app/        the app, with main
 src/render/     renderer, with Metal (metal_darwin.odin) or Vulkan (vulkan.odin) as its backend
 src/text/       fonts, shaping (kb_text_shape), rasterizing (CoreText or FreeType), glyph atlas
 src/ui/         box tree, layout, input, animation, menus, tooltips and the text field
-assets/fonts/   the Phosphor icon fonts (tools/icons.sh, MIT) and Noto Sans for Linux (tools/noto.sh, OFL)
+assets/fonts/   the icon font (tools/icons.py, from assets/icons/) and Noto Sans for Linux (tools/noto.sh, OFL)
 src/tidal/      TIDAL API library, see src/tidal/README.md
 src/audio/      FLAC and DASH streaming, fMP4, decoding, output through CoreAudio, PipeWire and WASAPI, the play queue's rules, ReplayGain
 src/jobs/       a thread-safe priority queue for jobs and results

@@ -312,7 +312,7 @@ typedef struct {
   float titlebar_inset; // where the window's buttons end, from the left edge
   float frame_interval; // seconds between the display's refreshes, 0 when unknown
   uint32_t window; // WINDOW_FLAG_*
-  uint32_t _pad;
+  uint32_t reduce_motion; // macOS and Windows: the user asked the system for less motion
 } Frame_Input;
 _Static_assert(sizeof(Frame_Input) == 72, "Frame_Input size must match platform.odin");
 

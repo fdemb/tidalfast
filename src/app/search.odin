@@ -25,6 +25,7 @@ import "core:hash"
 import "core:mem"
 import vmem "core:mem/virtual"
 import "core:log"
+import "core:math"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
@@ -46,6 +47,7 @@ SEARCH_ICON_W :: 36 // the magnifying glass at the field's start
 SEARCH_HEADER_H :: 106 // the results' title and what was found
 SEARCH_PLACEHOLDER :: "What do you want to play?"
 SEARCH_TABS_H :: 40 // the tabs under it, with their margins
+SEARCH_TAB_GAP :: 6
 
 Search_Tab :: enum u8 {
 	Songs,
@@ -92,6 +94,11 @@ Search :: struct {
 	loading:     bool,
 	query:       Small, // what the results are for
 	tab:         Search_Tab,
+	// Where the tabs' highlight is, in tabs from the first, how fast it
+	// moves, and the frame it was last drawn in.
+	tab_at:      f32,
+	tab_v:       f32,
+	tab_frame:   u64,
 	arena:       ^vmem.Arena, // owns found, adopted from the result
 	found:       Found_Lists,
 	error:       Small,
@@ -159,8 +166,15 @@ search_page_showing :: proc(s: ^State) -> bool {
 
 // search_open shows the search page with the field focused, for
 // pending_apply. Text left in the field is searched for again, so its
-// results come back.
-search_open :: proc(s: ^State) {
+// results come back. With query it searches for that, and leaves the focus.
+search_open :: proc(s: ^State, query := "") {
+	if query != "" {
+		if !search_page_showing(s) {
+			history_visit(s, Search_Place{})
+		}
+		search_go(s, query, nil)
+		return
+	}
 	s.search.focus = true
 	if search_page_showing(s) {
 		return
@@ -672,15 +686,37 @@ draw_search_tabs :: proc(s: ^State) {
 		ui.text_pad(10)
 		ui.text_align(.Center)
 		ui.radius(15)
+		// The highlight slides to the tab picked, over the ones between,
+		// and takes on their widths and lights their labels on the way. The
+		// widths are measured here, as a new row has no rects to go by.
+		if sr.tab_frame + 1 < s.ui.frame {
+			sr.tab_at, sr.tab_v = f32(sr.tab), 0
+		}
+		sr.tab_frame = s.ui.frame
+		ui.spring(&s.ui, &sr.tab_at, &sr.tab_v, f32(sr.tab), 36)
+		labels: [Search_Tab]string
+		tab_x, tab_w: [Search_Tab]f32
+		x: f32 = LIST_PAD
 		for tab in Search_Tab {
-			ui.text_style(.Medium, 13, TEXT if sr.tab == tab else SECONDARY)
-			ui.set_next_background(SURFACE_ACTIVE if sr.tab == tab else {})
-			label := fmt.tprintf("%s  %d###tab%d", names[tab], counts[tab], int(tab))
-			sig := ui.button(label, ui.text_size(12), ui.fill())
+			labels[tab] = fmt.tprintf("%s  %d", names[tab], counts[tab])
+			tab_x[tab] = x
+			tab_w[tab] = ui.text_width(.Medium, 13, labels[tab]) + 32
+			x += tab_w[tab] + SEARCH_TAB_GAP
+		}
+		from := Search_Tab(clamp(int(sr.tab_at), 0, len(Search_Tab) - 2))
+		to := Search_Tab(int(from) + 1)
+		part := sr.tab_at - f32(from)
+		ui.set_next_background(SURFACE_ACTIVE)
+		lit := ui.box_make("", {.Floating_X, .Floating_Y, .Draw_Background}, ui.px(math.lerp(tab_w[from], tab_w[to], part)), ui.px(30))
+		lit.fixed_pos.x = math.lerp(tab_x[from], tab_x[to], part)
+		for tab in Search_Tab {
+			ui.text_style(.Medium, 13, mix(SECONDARY, TEXT, max(1 - abs(sr.tab_at - f32(tab)), 0)))
+			sig := ui.button(fmt.tprintf("%s###tab%d", labels[tab], int(tab)), ui.px(tab_w[tab]), ui.fill())
 			if sig.clicked {
 				sr.tab = tab
+				ui.data_changed()
 			}
-			ui.spacer(ui.px(6))
+			ui.spacer(ui.px(SEARCH_TAB_GAP))
 		}
 	}
 }

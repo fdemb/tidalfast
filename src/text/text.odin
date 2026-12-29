@@ -1,5 +1,5 @@
 // Text: the system's UI font (SF Pro on macOS, Segoe UI Variable on
-// Windows, the built-in Noto Sans on Linux) and the built-in Phosphor icons
+// Windows, the built-in Noto Sans on Linux) and the built-in icons
 // loaded into kb_text_shape and the OS's font rasterizer (CoreText on
 // macOS, DirectWrite on Windows, FreeType on Linux), shaping with
 // kb_text_shape, rasterizing into glyph atlases, and drawing through the
@@ -49,63 +49,11 @@ Font :: enum u8 {
 	Medium,
 	Semibold,
 	Bold,
-	Icon, // Phosphor Bold, the ICON_ strings below
-	Icon_Fill, // Phosphor Fill
+	Icon,
 }
 
-// The icon fonts are built in. The others are the system's (load_system).
 @(private)
-ICON_FILES := #partial [Font][]byte {
-	.Icon      = #load("../../assets/fonts/Phosphor-Bold.ttf"),
-	.Icon_Fill = #load("../../assets/fonts/Phosphor-Fill.ttf"),
-}
-
-// The icons in the Phosphor fonts, cut down to these by tools/icons.sh.
-// Each is drawn as text in .Icon or .Icon_Fill, as noted. A glyph fills a
-// square em, centred on the line.
-ICON_PLAY :: "\ue3d0" // Icon_Fill
-ICON_PAUSE :: "\ue39e" // Icon_Fill
-ICON_SKIP_BACK :: "\ue5a4" // Icon_Fill
-ICON_SKIP_FORWARD :: "\ue5a6" // Icon_Fill
-ICON_SHUFFLE :: "\ue422" // Icon
-ICON_REPEAT :: "\ue3f6" // Icon
-ICON_REPEAT_ONCE :: "\ue3f8" // Icon
-ICON_CARET_LEFT :: "\ue138" // Icon
-ICON_CARET_RIGHT :: "\ue13a" // Icon
-ICON_HEART :: "\ue2a8" // Icon
-ICON_HEART_FILL :: "\ue2a8" // Icon_Fill
-ICON_DOTS_THREE :: "\ue1fe" // Icon
-ICON_SHARE_NETWORK :: "\ue408" // Icon
-ICON_PLUS :: "\ue3d4" // Icon
-ICON_CHECK :: "\ue182" // Icon
-ICON_HOUSE :: "\ue2c2" // Icon
-ICON_HOUSE_FILL :: "\ue2c2" // Icon_Fill
-ICON_SPEAKER_HIFI :: "\uea08" // Icon
-ICON_SPEAKER_HIGH :: "\ue44a" // Icon
-ICON_SPEAKER_LOW :: "\ue44c" // Icon
-ICON_SPEAKER_SLASH :: "\ue45a" // Icon
-ICON_MAGNIFYING_GLASS :: "\ue30c" // Icon
-ICON_MAGNIFYING_GLASS_FILL :: "\ue30c" // Icon_Fill
-ICON_GEAR :: "\ue270" // Icon
-ICON_CARET_UP_DOWN :: "\ue140" // Icon
-ICON_SIGN_OUT :: "\ue42a" // Icon
-ICON_USER :: "\ue4c2" // Icon
-ICON_PLAY_BOLD :: "\ue3d0" // Icon
-ICON_VINYL :: "\uecac" // Icon
-ICON_LINK :: "\ue2e2" // Icon
-ICON_USER_PLUS :: "\ue4d0" // Icon
-ICON_USER_MINUS :: "\ue4ce" // Icon
-ICON_PLAYLIST :: "\ue6aa" // Icon
-ICON_ARROW_RIGHT :: "\ue06c" // Icon
-ICON_SCISSORS :: "\ueae0" // Icon
-ICON_COPY :: "\ue1ca" // Icon
-ICON_CLIPBOARD :: "\ue198" // Icon
-ICON_SELECT_ALL :: "\ue746" // Icon
-ICON_DEVICES :: "\ueba4" // Icon
-ICON_LAPTOP :: "\ue586" // Icon
-ICON_QUEUE :: "\ue6ac" // Icon
-ICON_LIST_PLUS :: "\ue2f8" // Icon
-ICON_MINUS_CIRCLE :: "\ue32c" // Icon
+ICON_FILE := #load("../../assets/fonts/Icons.ttf")
 
 MAX_FACES :: 32 // also kb_text_shape's font stack limit
 FALLBACK_CAPACITY :: 256 // to start with; it doubles when three quarters full
@@ -253,7 +201,7 @@ init :: proc(t: ^State, wake: proc "c" () = nil) -> bool {
 	atlas_init(&t.atlas)
 
 	for font in Font {
-		ok := load_embedded(t, font, ICON_FILES[font]) if font >= .Icon else load_system(t, font)
+		ok := load_embedded(t, font, ICON_FILE) if font == .Icon else load_system(t, font)
 		if !ok {
 			return false
 		}

@@ -764,3 +764,39 @@ device_key_is_kept :: proc(t: ^testing.T) {
 	testing.expect(t, !kept && other != {} && other != key)
 	testing.expect_value(t, string(memory.key), broken)
 }
+
+// The palette's shuffle, repeat and mute are the device's, as the player
+// bar's are, and leave this computer's settings alone.
+@(test)
+palette_controls_the_device :: proc(t: ^testing.T) {
+	d: Devices_Test
+	defer devices_end(&d)
+	if !devices_begin(t, &d) {
+		return
+	}
+	s := d.s
+	app.playback_play_row(s, 3)
+	if !move_there(t, &d) {
+		return
+	}
+	run :: proc(t: ^testing.T, d: ^Devices_Test, name: string) {
+		library_frame(t, d.s, &d.f, key(.K, {ui.PRIMARY}))
+		library_frame(t, d.s, &d.f)
+		library_frame(t, d.s, &d.f, type_text(&d.f, name))
+		testing.expect_value(t, app.palette_entries(d.s, name)[0].name, name)
+		library_frame(t, d.s, &d.f, key(.Return))
+		library_frame(t, d.s, &d.f)
+	}
+	shuffle, repeat := s.settings.shuffle, s.settings.repeat
+	before := app.playback_repeat(s)
+	run(t, &d, "Turn shuffle off" if app.playback_shuffle(s) else "Turn shuffle on")
+	run(t, &d, "Repeat all" if before == .Off else "Repeat one" if before == .All else "Turn repeat off")
+	testing.expect(t, app.playback_repeat(s) != before)
+	run(t, &d, "Mute")
+	testing.expect_value(t, app.playback_volume(s), 0)
+	run(t, &d, "Unmute")
+	testing.expect(t, abs(app.playback_volume(s) - 0.8) < 0.01)
+	testing.expect_value(t, s.settings.shuffle, shuffle)
+	testing.expect_value(t, s.settings.repeat, repeat)
+	testing.expect_value(t, s.settings.volume, 0.5)
+}

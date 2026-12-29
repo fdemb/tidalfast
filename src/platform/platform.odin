@@ -312,7 +312,8 @@ Frame_Input :: struct {
 	// know. A frame after an idle gap steps this long.
 	frame_interval:  f32,
 	window:          Window_Flags,
-	_:               u32,
+	// macOS and Windows: the user asked the system for less motion.
+	reduce_motion:   b32,
 }
 
 Frame_Result :: struct {

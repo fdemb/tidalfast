@@ -275,7 +275,7 @@ draw_device_button :: proc(s: ^State, anchor: [2]f32) {
 	ui.radius(DEVICE_W / 2)
 	on := remote_on(s)
 	color := ACCENT if on || ui.menu_is_open(DEVICE_MENU) else SECONDARY
-	_, sig := icon_button("devices", text.ICON_DEVICES, .Icon, "Play on another device", color, 1, DEVICE_W, {.Focusable}, 18)
+	_, sig := icon_button("devices", text.ICON_DEVICES, "Play on another device", color, 1, DEVICE_W, {.Focusable}, 18)
 	if sig.clicked {
 		open_device_menu(s)
 	}

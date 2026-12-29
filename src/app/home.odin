@@ -169,7 +169,7 @@ sidebar_nav_row :: proc(id, name, icon: string, current: bool, hint := "") -> (c
 		ui.accessible(b, .Button, name, selected = current)
 		clicked = ui.signal(b).clicked
 		ui.spacer(ui.px(ROW_PAD))
-		ui.text_style(.Icon_Fill if current else .Icon, 17, TEXT if current else SECONDARY)
+		ui.text_style(.Icon, 17, TEXT if current else SECONDARY)
 		ui.set_next_text_align(.Center)
 		ui.label(icon, ui.px(18), ui.fill())
 		ui.spacer(ui.px(10))

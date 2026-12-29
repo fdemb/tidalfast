@@ -123,7 +123,7 @@ draw_item_menu :: proc(s: ^State) {
 	m := &s.library.item_menu
 	if ui.menu(ITEM_MENU, MENU_W) {
 		ui.text_style(.Regular, 13, TEXT)
-		if ui.menu_item("Play", text.ICON_PLAY_BOLD).clicked {
+		if ui.menu_item("Play", text.ICON_PLAY_OUTLINE).clicked {
 			pending_set(s, Play_Place{m.place, .In_Order})
 		}
 		if ui.menu_item("Shuffle", text.ICON_SHUFFLE).clicked {

@@ -35,6 +35,8 @@ first_frames_match_the_next :: proc(t: ^testing.T) {
 		s.settings.devices[0] = {name = app.small("Kitchen"), address = app.small("192.168.1.20:7700")}
 		s.settings.device_count = 1
 		load_fallbacks(&fonts, s.rows)
+		// What slides into place moves between the two frames on purpose.
+		s.ui.reduce_motion = true
 		// Past the first second, which a new view's floating scrollbar
 		// takes as having just scrolled.
 		f := Frame{fonts = &fonts, size = size, now = 100}
@@ -105,6 +107,13 @@ first_frames_match_the_next :: proc(t: ^testing.T) {
 		library_frame(t, s, &f, key(.Left, {ui.PRIMARY}))
 		library_frame(t, s, &f)
 		expect_next_frame_same(t, s, &f, at, "back to Home")
+		settle_frames(t, s, &f)
+
+		library_frame(t, s, &f, press(s, "Home"))
+		library_frame(t, s, &f)
+		settle_frames(t, s, &f)
+		library_frame(t, s, &f, key(.K, {ui.PRIMARY}))
+		expect_next_frame_same(t, s, &f, at, "the palette")
 	}
 }
 

@@ -49,7 +49,6 @@ FC_WEIGHTS := [Font]c.int {
 	.Semibold  = 180,
 	.Bold      = 200,
 	.Icon      = 200,
-	.Icon_Fill = 200,
 }
 
 // load finds a fallback font with the request's character, the way

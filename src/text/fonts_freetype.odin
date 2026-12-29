@@ -220,8 +220,7 @@ FONT_NAMES := [Font]string {
 	.Medium    = "Noto Sans Medium",
 	.Semibold  = "Noto Sans SemiBold",
 	.Bold      = "Noto Sans Bold",
-	.Icon      = "Phosphor Bold",
-	.Icon_Fill = "Phosphor Fill",
+	.Icon      = "TIDALfast Icons",
 }
 
 // face_native_init notes which face of a collection this is and whether
