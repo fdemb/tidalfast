@@ -12,6 +12,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
+import "../src/channel"
 import "../src/playback"
 import "../src/server"
 import "../src/tidal"
@@ -25,8 +26,25 @@ Running :: struct {
 	thread: ^thread.Thread,
 }
 
+// SERVER_KEY is the test servers' private key, and CLIENT_KEY the one of a
+// client they're paired with from the start.
+SERVER_KEY :: channel.Key{0 ..= 31 = 0x51}
+CLIENT_KEY :: channel.Key{0 ..= 31 = 0xc1}
+
+key_public :: proc(private: channel.Key) -> channel.Key {
+	private := private
+	return channel.key_public(&private)
+}
+
 server_start :: proc(opts: server.Options) -> (r: Running, ok: bool) {
 	opts := opts
+	if opts.key == {} {
+		opts.key = SERVER_KEY
+	}
+	if opts.paired.path == "" && opts.paired.count == 0 {
+		opts.paired.list[0] = {key = key_public(CLIENT_KEY), name = playback.small("Test")}
+		opts.paired.count = 1
+	}
 	if opts.listen.address == nil {
 		opts.listen.address = net.IP4_Loopback
 	}
@@ -166,7 +184,6 @@ track_title :: proc(obj: json.Object) -> string {
 	return field(t, "title")
 }
 
-@(private = "file")
 play_line :: proc(n, index: int, position: f64 = 0) -> string {
 	b := strings.builder_make(context.temp_allocator)
 	fmt.sbprintf(&b, `{{"cmd":"play","index":%d,"position":%v,"items":[`, index, position)
@@ -251,7 +268,6 @@ server_plays_what_a_client_sends :: proc(t: ^testing.T) {
 }
 
 // mock_flac makes m answer every track's stream with the same FLAC.
-@(private = "file")
 mock_flac :: proc(m: ^Mock) {
 	file, _ := test_flac(200, 0)
 	m.files["/a.flac"] = file
@@ -746,7 +762,6 @@ server_reads_long_lines :: proc(t: ^testing.T) {
 	testing.expect(t, c.closed, "the connection is closed")
 }
 
-@(private = "file")
 expired_login :: proc(path: string) -> bool {
 	return os.write_entire_file(path, `{"token_type": {"data": "Bearer"}, "session_id": {"data": null}, "access_token": {"data": "old"}, "refresh_token": {"data": "refresh-0"}, "is_pkce": {"data": true}, "expiry_time": {"data": "2020-01-01T00:00:00"}}`) == nil
 }
@@ -1164,7 +1179,7 @@ server_limits_connections :: proc(t: ^testing.T) {
 	}
 	for &c in conns {
 		connected: bool
-		c, connected = connect(&r)
+		c, connected = dial(&r)
 		testing.expect(t, connected)
 		hello, _ := next_line(&c)
 		testing.expect_value(t, field(hello, "type"), "hello")
@@ -1179,7 +1194,7 @@ server_limits_connections :: proc(t: ^testing.T) {
 	start := time.tick_now()
 	again := false
 	for !again && time.tick_since(start) < 3 * time.Second {
-		c, _ := connect(&r)
+		c, _ := dial(&r)
 		defer hang_up(&c)
 		line, _ := next_line(&c)
 		again = field(line, "type") == "hello"

@@ -1,5 +1,6 @@
 package tidal_tests
 
+import "base:runtime"
 import vmem "core:mem/virtual"
 import "core:fmt"
 import "core:net"
@@ -10,8 +11,11 @@ import "core:time"
 
 import app "../src/app"
 import "../src/audio"
+import "../src/channel"
 import "../src/playback"
 import "../src/remote"
+import "../src/server"
+import "../src/tidal"
 import "../src/ui"
 
 // The app playing on a tidalfast-server in this process: moving playback
@@ -26,14 +30,15 @@ Devices_Test :: struct {
 }
 
 @(private = "file")
-devices_begin :: proc(t: ^testing.T, d: ^Devices_Test, fake := true) -> bool {
+devices_begin :: proc(t: ^testing.T, d: ^Devices_Test, fake := true, opts := server.Options{name = "Kitchen", fake = true, volume = 0.8}) -> bool {
 	_ = vmem.arena_init_growing(&d.arena)
 	ok: bool
-	d.r, ok = server_start({name = "Kitchen", id = "k1", fake = true, volume = 0.8})
+	d.r, ok = server_start(opts)
 	testing.expect(t, ok, "the server listens")
 	context.allocator = vmem.arena_allocator(&d.arena)
 	d.s = library_state(true)
 	d.s.data.fake = fake
+	d.s.data.device_key = {state = .Ready, key = CLIENT_KEY, kept = true}
 	d.s.playback.player = audio.create(proc "c" () {}, 0, null_output = true)
 	d.s.settings.volume = 0.5
 	d.f.now = 100
@@ -57,7 +62,7 @@ devices_end :: proc(d: ^Devices_Test) {
 
 @(private = "file")
 kitchen :: proc(d: ^Devices_Test) -> app.Device {
-	return {name = app.small("Kitchen"), address = app.small(fmt.tprintf("127.0.0.1:%d", d.r.srv.port))}
+	return {name = app.small("Kitchen"), address = app.small(fmt.tprintf("127.0.0.1:%d", d.r.srv.port)), key = key_public(SERVER_KEY)}
 }
 
 // until runs frame starts until done says yes, for up to 6 s.
@@ -94,7 +99,7 @@ move_there :: proc(t: ^testing.T, d: ^Devices_Test, loc := #caller_location) -> 
 // server_says connects as another client and returns what the server plays.
 @(private = "file")
 server_says :: proc(d: ^Devices_Test) -> (state: remote.Play_State, track: i64) {
-	c := remote.open(fmt.tprintf("127.0.0.1:%d", d.r.srv.port), {wake = proc "c" () {}})
+	c := remote.open(fmt.tprintf("127.0.0.1:%d", d.r.srv.port), {wake = proc "c" () {}, key = CLIENT_KEY, pin = key_public(SERVER_KEY)})
 	defer remote.close(c, wait = true)
 	start := time.tick_now()
 	for time.tick_since(start) < 3 * time.Second {
@@ -124,6 +129,10 @@ device_takes_playback_and_gives_it_back :: proc(t: ^testing.T) {
 	key := pb.list_key
 	title := app.playback_item(s).title
 
+	// As the settings have it after pairing, with an old name.
+	s.settings.devices[0] = kitchen(&d)
+	s.settings.devices[0].name = app.small("Old name")
+	s.settings.device_count = 1
 	if !move_there(t, &d) {
 		return
 	}
@@ -139,9 +148,12 @@ device_takes_playback_and_gives_it_back :: proc(t: ^testing.T) {
 	testing.expect_value(t, line, "Playing on Kitchen")
 	testing.expect(t, !fault)
 	testing.expect(t, strings.contains(app.status_bar_text(s), "Playing on Kitchen"))
-	// It's remembered, by the name it gave.
+	// The settings follow the name it gives, and keep its key.
+	testing.expect_value(t, playback.small_str(&s.settings.devices[0].name), "Kitchen")
+	testing.expect(t, s.settings.devices[0].key == key_public(SERVER_KEY))
+	testing.expect_value(t, s.settings.devices[0].login, app.Device_Login.Fake)
 	testing.expect_value(t, s.settings.device_count, 1)
-	testing.expect_value(t, playback.small_str(&s.settings.devices[0].id), "k1")
+	testing.expect_value(t, playback.small_str(&s.settings.devices[0].id), channel.key_id(key_public(SERVER_KEY), context.temp_allocator))
 
 	// The controls show at once, and the server agrees.
 	app.playback_toggle(s)
@@ -221,7 +233,7 @@ device_that_plays_is_joined :: proc(t: ^testing.T) {
 		return
 	}
 	s := d.s
-	c := remote.open(fmt.tprintf("127.0.0.1:%d", d.r.srv.port), {wake = proc "c" () {}})
+	c := remote.open(fmt.tprintf("127.0.0.1:%d", d.r.srv.port), {wake = proc "c" () {}, key = CLIENT_KEY, pin = key_public(SERVER_KEY)})
 	defer remote.close(c, wait = true)
 	id: i64
 	for start := time.tick_now(); id == 0 && time.tick_since(start) < 3 * time.Second; {
@@ -286,7 +298,7 @@ device_plays_a_row_and_edits_its_queue :: proc(t: ^testing.T) {
 
 	// Another client's edit makes ours stale, and it goes again on the new
 	// queue.
-	c := remote.open(fmt.tprintf("127.0.0.1:%d", d.r.srv.port), {wake = proc "c" () {}})
+	c := remote.open(fmt.tprintf("127.0.0.1:%d", d.r.srv.port), {wake = proc "c" () {}, key = CLIENT_KEY, pin = key_public(SERVER_KEY)})
 	defer remote.close(c, wait = true)
 	for start := time.tick_now(); remote.remove(c, s.remote.generation, 0) == 0 && time.tick_since(start) < 3 * time.Second; {
 		time.sleep(2 * time.Millisecond)
@@ -365,7 +377,7 @@ device_that_drops_is_found_again :: proc(t: ^testing.T) {
 	testing.expect(t, app.playback_playing(s), "a command that can't go out changes nothing")
 
 	ok: bool
-	d.r, ok = server_start({name = "Kitchen", id = "k1", fake = true, volume = 1, listen = {address = net.IP4_Loopback, port = port}})
+	d.r, ok = server_start({name = "Kitchen", fake = true, volume = 1, listen = {address = net.IP4_Loopback, port = port}})
 	testing.expect(t, ok)
 	testing.expect(t, until(s, proc(s: ^app.State) -> bool {return s.remote.online && s.remote.state == .Stopped}), "it's back, with nothing playing")
 	app.playback_play_row(s, 6)
@@ -501,8 +513,8 @@ devices_are_saved :: proc(t: ^testing.T) {
 	path := fmt.tprintf("%s/tidalfast-devices-%d.json", os.temp_directory(context.temp_allocator) or_else "/tmp", os.get_pid())
 	defer os.remove(path)
 	st := app.Settings{volume = 0.5, device_count = 2}
-	st.devices[0] = {app.small("Living \"room\""), app.small("10.0.0.2:7700"), app.small("abc")}
-	st.devices[1] = {{}, app.small("den.local:7700"), {}}
+	st.devices[0] = {name = app.small("Living \"room\""), address = app.small("10.0.0.2:7700"), id = app.small("abc"), key = key_public(SERVER_KEY), login = .In, account = app.small("Ann")}
+	st.devices[1] = {address = app.small("den.local:7700")}
 	testing.expect(t, app.settings_save(path, st))
 	back, ok := app.settings_load(path)
 	testing.expect(t, ok)
@@ -521,7 +533,8 @@ device_menu_picks_and_adds :: proc(t: ^testing.T) {
 	}
 	context.allocator = vmem.arena_allocator(&d.arena)
 	s := d.s
-	s.settings.devices[0] = {app.small("Den"), app.small("10.0.0.2:7700"), app.small("d1")}
+	s.data.device_key.key = STRANGER_KEY // the server doesn't know it
+	s.settings.devices[0] = {name = app.small("Den"), address = app.small("10.0.0.2:7700"), id = app.small("d1"), key = {0 = 1}}
 	s.settings.device_count = 1
 	dv := &s.remote.devices
 	dv.found[0] = {app.small("Den"), app.small("d1"), app.small("10.0.0.3:7700")}
@@ -535,6 +548,10 @@ device_menu_picks_and_adds :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(app.device_rows(s)), 2)
 	_, attic := access_node(s, "Attic")
 	testing.expect(t, attic)
+	den, _ := access_node(s, "Den")
+	testing.expect_value(t, string(den.value), "Online")
+	unknown, _ := access_node(s, "Attic")
+	testing.expect_value(t, string(unknown.value), "Not paired")
 
 	library_frame(t, s, &d.f, press(s, "Add device"))
 	library_frame(t, s, &d.f)
@@ -549,6 +566,8 @@ device_menu_picks_and_adds :: proc(t: ^testing.T) {
 	library_frame(t, s, &d.f, type_text(&d.f, playback.small_str(&address)))
 	library_frame(t, s, &d.f, key(.Return))
 	testing.expect(t, !ui.menu_is_open(app.ADD_DEVICE_MENU))
+	pair_through_dialog(t, &d)
+	testing.expect(t, !ui.menu_is_open(app.PAIR_DIALOG), "with nothing left to ask it plays there")
 	testing.expect(t, until(s, proc(s: ^app.State) -> bool {return app.remote_on(s) && s.remote.online}))
 	testing.expect_value(t, s.settings.device_count, 2)
 	testing.expect_value(t, playback.small_str(&s.settings.devices[1].name), "Kitchen")
@@ -561,4 +580,187 @@ device_menu_picks_and_adds :: proc(t: ^testing.T) {
 	app.device_forget(s, 0)
 	testing.expect_value(t, s.settings.device_count, 1)
 	testing.expect_value(t, playback.small_str(&s.settings.devices[0].name), "Kitchen")
+}
+
+// pair_through_dialog has the owner open pairing and says yes on both sides.
+@(private = "file")
+pair_through_dialog :: proc(t: ^testing.T, d: ^Devices_Test, loc := #caller_location) {
+	s := d.s
+	testing.expect(t, until(s, proc(s: ^app.State) -> bool {return s.remote.pair.step == .Waiting}), "it waits for the device", loc = loc)
+	library_frame(t, s, &d.f)
+	library_frame(t, s, &d.f)
+	_, says_how := access_node(s, "tidalfast-server pair")
+	testing.expect(t, says_how, loc = loc)
+	owner, ok := noise_dial(&d.r, SERVER_KEY)
+	if !testing.expect(t, ok, loc = loc) {
+		return
+	}
+	defer noise_hang_up(&owner)
+	noise_say(&owner, `{"cmd":"pair_open"}`)
+	testing.expect(t, until(s, proc(s: ^app.State) -> bool {return s.remote.pair.step == .Code}), loc = loc)
+	code := text_of(noise_next(&owner, "pairing"), "code")
+	if !testing.expect_value(t, len(code), 6, loc = loc) {
+		return
+	}
+	label := strings.concatenate({code[:3], " ", code[3:]})
+	defer delete(label)
+	library_frame(t, s, &d.f)
+	_, shown := access_node(s, label)
+	testing.expect(t, shown, "both sides show one code", loc = loc)
+	library_frame(t, s, &d.f, press(s, "They match"))
+	testing.expect_value(t, s.remote.pair.step, app.Pair_Step.Confirmed, loc = loc)
+	pair_answer(&owner, true)
+	testing.expect(t, until(s, proc(s: ^app.State) -> bool {
+		p := &s.remote.pair
+		return p.step == .None || (p.step == .Manage && p.knows_login)
+	}), "it's paired", loc = loc)
+	library_frame(t, s, &d.f)
+}
+
+// A device that shows another key than the pinned one says so, plays
+// nothing, and takes the user to pair again.
+@(test)
+device_with_another_key_is_refused :: proc(t: ^testing.T) {
+	d: Devices_Test
+	defer devices_end(&d)
+	if !devices_begin(t, &d) {
+		return
+	}
+	context.allocator = vmem.arena_allocator(&d.arena)
+	s := d.s
+	known := kitchen(&d)
+	known.key = {0 = 9}
+	known.id = app.small("0123456789abcdef")
+	s.settings.devices[0] = known
+	s.settings.device_count = 1
+	app.playback_play_row(s, 1)
+	s.remote.pick = known
+	testing.expect(t, until(s, proc(s: ^app.State) -> bool {return s.remote.pair.step == .Changed}))
+	testing.expect(t, !app.remote_on(s) && app.playback_playing(s), "playback stays here")
+	testing.expect(t, s.settings.devices[0].key == known.key, "the pin stays")
+	library_frame(t, s, &d.f)
+	library_frame(t, s, &d.f)
+	_, says := access_node(s, "This device's identity changed")
+	testing.expect(t, says)
+	_, toast := app.current_error(s)
+	testing.expect_value(t, toast, "The identity of Kitchen changed.")
+
+	library_frame(t, s, &d.f, press(s, "Cancel"))
+	library_frame(t, s, &d.f)
+	library_frame(t, s, &d.f, press(s, "Play on another device"))
+	library_frame(t, s, &d.f)
+	row, _ := access_node(s, "Kitchen")
+	testing.expect_value(t, string(row.value), "Identity changed")
+	library_frame(t, s, &d.f, press(s, "Kitchen"))
+	testing.expect(t, until(s, proc(s: ^app.State) -> bool {return s.remote.pair.step == .Changed}), "it isn't let in the second time either")
+	library_frame(t, s, &d.f)
+	library_frame(t, s, &d.f)
+	library_frame(t, s, &d.f, press(s, "Pair again"))
+	pair_through_dialog(t, &d)
+	testing.expect(t, until(s, plays_there))
+	testing.expect_value(t, s.settings.device_count, 1)
+	testing.expect(t, s.settings.devices[0].key == key_public(SERVER_KEY), "the new key is pinned")
+}
+
+// Settings has a device's login: the user logs it in through the browser,
+// and logs it out.
+@(test)
+device_gets_a_login_in_settings :: proc(t: ^testing.T) {
+	context.logger.lowest_level = .Fatal
+	m: Mock
+	mock_start(&m)
+	defer mock_stop(&m)
+	dir := temp_dir(t)
+	defer os.remove_all(dir)
+	l := server.Login {
+		session = tidal.session_create(),
+		path    = fmt.tprintf("%s/session.json", dir),
+	}
+	defer delete(l.path)
+	l.path = strings.clone(l.path)
+	defer tidal.session_destroy(l.session)
+	tidal.session_point_at(l.session, m.base_url)
+	l.session.config.api_oauth2_token = fmt.aprintf("%stoken", m.base_url)
+	defer delete(l.session.config.api_oauth2_token)
+	d: Devices_Test
+	defer devices_end(&d)
+	if !devices_begin(t, &d, opts = {name = "Kitchen", login = &l, volume = 1}) {
+		return
+	}
+	context.allocator = vmem.arena_allocator(&d.arena)
+	s := d.s
+	s.settings.devices[0] = kitchen(&d)
+	s.settings.device_count = 1
+	app.pending_set(s, app.Settings_Place{})
+	app.pending_apply(s)
+	library_frame(t, s, &d.f)
+	library_frame(t, s, &d.f, press(s, "Manage Kitchen"))
+	@(static) opened: int
+	@(static) url: app.Small
+	opened = 0
+	s.remote.pair.open_url = proc(address: string) -> bool {
+		opened += 1
+		url = app.small(address)
+		return true
+	}
+	testing.expect(t, until(s, proc(s: ^app.State) -> bool {return s.remote.pair.knows_login && s.remote.pair.login.state == .None}))
+
+	// The mock's login page isn't TIDAL's, so it isn't opened.
+	library_frame(t, s, &d.f)
+	library_frame(t, s, &d.f)
+	library_frame(t, s, &d.f, press(s, "Log in with TIDAL"))
+	testing.expect(t, until(s, proc(s: ^app.State) -> bool {return s.remote.pair.note.len > 0}))
+	testing.expect_value(t, opened, 0)
+	testing.expect_value(t, s.remote.pair.step, app.Pair_Step.Manage)
+
+	// An app pointed at the mock takes it.
+	s.data.session = tidal.session_create(allocator = runtime.heap_allocator())
+	tidal.session_point_at(s.data.session, m.base_url)
+	library_frame(t, s, &d.f)
+	library_frame(t, s, &d.f, press(s, "Log in with TIDAL"))
+	testing.expect(t, until(s, proc(s: ^app.State) -> bool {return s.remote.pair.step == .Paste}))
+	testing.expect_value(t, opened, 1)
+	testing.expect(t, strings.has_prefix(playback.small_str(&url), m.base_url))
+	library_frame(t, s, &d.f)
+	library_frame(t, s, &d.f, type_text(&d.f, "https://example.com/?code=1"))
+	library_frame(t, s, &d.f, key(.Return))
+	testing.expect(t, s.remote.pair.note.len > 0 && s.remote.pair.asked == 0, "a wrong address stays here")
+	library_frame(t, s, &d.f, key(.A, {ui.PRIMARY}))
+	library_frame(t, s, &d.f, type_text(&d.f, fmt.tprintf("%sandroid/login/auth?code=abc", m.base_url)))
+	library_frame(t, s, &d.f, key(.Return))
+	testing.expect(t, until(s, proc(s: ^app.State) -> bool {return s.remote.pair.step == .Manage && s.remote.pair.login.state == .In}))
+	testing.expect_value(t, s.settings.devices[0].login, app.Device_Login.In)
+	library_frame(t, s, &d.f)
+	library_frame(t, s, &d.f, press(s, "Log it out"))
+	testing.expect(t, until(s, proc(s: ^app.State) -> bool {return s.remote.pair.login.state == .None}))
+	testing.expect_value(t, s.settings.devices[0].login, app.Device_Login.None)
+	library_frame(t, s, &d.f)
+	library_frame(t, s, &d.f, key(.Escape))
+	app.playback_update(s, nil)
+	testing.expect(t, s.remote.pair.client == nil, "Escape closes it and hangs up")
+}
+
+// The key servers know the app by is made once and kept beside the login,
+// and one that's there but can't be read isn't written over.
+@(test)
+device_key_is_kept :: proc(t: ^testing.T) {
+	memory: app.Memory_Keychain
+	k: app.Keychain = &memory
+	defer app.keychain_delete(&k)
+	defer app.keychain_delete(&k, app.KEYCHAIN_DEVICE_ACCOUNT)
+	login := "the login"
+	app.keychain_set(&k, transmute([]u8)login)
+
+	key, kept := app.device_key_load(&k)
+	testing.expect(t, kept && key != {})
+	again, still := app.device_key_load(&k)
+	testing.expect(t, still && again == key)
+	testing.expect_value(t, string(memory.item), login)
+
+	broken := "not a key"
+	app.keychain_set(&k, transmute([]u8)broken, app.KEYCHAIN_DEVICE_ACCOUNT)
+	other: channel.Key
+	other, kept = app.device_key_load(&k)
+	testing.expect(t, !kept && other != {} && other != key)
+	testing.expect_value(t, string(memory.key), broken)
 }

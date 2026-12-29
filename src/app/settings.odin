@@ -31,6 +31,7 @@ import "core:strings"
 import "core:sync"
 
 import "../audio"
+import "../channel"
 import "../sys"
 import "../ui"
 
@@ -49,7 +50,7 @@ Settings :: struct {
 	// GNOME's window button layout as the portal last gave it, for the
 	// window's first frame. nil until it has.
 	button_layout: Maybe(Button_Layout),
-	// The servers played on or added by address, see devices.odin.
+	// The servers paired with, see devices.odin.
 	devices:       [MAX_DEVICES]Device,
 	device_count:  int,
 }
@@ -151,6 +152,9 @@ Device_File :: struct {
 	name:    string,
 	address: string,
 	id:      string,
+	key:     string `json:"key,omitempty"`, // its public key, in hex, once paired
+	login:   string `json:"login,omitempty"`, // see Device
+	account: string `json:"account,omitempty"`,
 }
 
 @(private = "file")
@@ -193,7 +197,18 @@ settings_decode_json :: proc(data: []u8) -> (st: Settings, ok: bool) {
 	}
 	for d in f.devices {
 		if address, valid := device_address(d.address); valid && st.device_count < MAX_DEVICES {
-			st.devices[st.device_count] = {small(d.name), address, small(d.id)}
+			one := Device {
+				name    = small(d.name),
+				address = address,
+				id      = small(d.id),
+				account = small(d.account),
+			}
+			if d.key != "" {
+				// A broken one makes it a device to pair with again.
+				one.key, _ = channel.key_from_hex(d.key)
+			}
+			one.login, _ = reflect.enum_from_name(Device_Login, d.login)
+			st.devices[st.device_count] = one
 			st.device_count += 1
 		}
 	}
@@ -229,7 +244,18 @@ settings_save :: proc(path: string, st: Settings) -> bool {
 	st := st
 	f.devices = make([]Device_File, st.device_count, context.temp_allocator)
 	for &d, i in st.devices[:st.device_count] {
-		f.devices[i] = {small_str(&d.name), small_str(&d.address), small_str(&d.id)}
+		f.devices[i] = {
+			name    = small_str(&d.name),
+			address = small_str(&d.address),
+			id      = small_str(&d.id),
+			account = small_str(&d.account),
+		}
+		if device_paired(&d) {
+			f.devices[i].key = channel.key_hex(d.key, context.temp_allocator)
+		}
+		if d.login != .Unknown {
+			f.devices[i].login = fmt.tprint(d.login)
+		}
 	}
 	if st.device.rate != 0 {
 		c := st.device

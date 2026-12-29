@@ -2,16 +2,73 @@ package server
 
 // The control protocol: one JSON object per line, over TCP, both ways.
 //
-// A client's first line is a hello with the protocol it speaks:
+// Protocol 2 is encrypted. A client starts with a Noise handshake
+// (src/channel), and the lines then go in its frames. Each side learns the
+// other's static key from it, and the client hangs up if the server's isn't
+// the one it pinned when they paired. The server says hello:
 //
-//     {"cmd":"hello","protocol":1}
+//     {"type":"hello","protocol":2,"name":"Living room","id":"5f0c…","paired":true}
 //
-// Any other first line, one past 4 KB, none within 10 s, or a protocol the
-// server doesn't speak, gets an error and the connection is closed. A web
-// page can make a browser send an HTTP request to a server on this machine,
-// with commands as its body, and this keeps those out. The server takes 32
-// connections and answers any more with an error. Then come commands, each
-// with a "cmd":
+// id is made from the server's key (channel.key_id), so it stays the same
+// when the server restarts or gets another address or name, and mDNS gives
+// the same one. If paired is false the client can only pair, as below. If
+// it's true the client answers with a hello of its own, and then sends
+// commands:
+//
+//     {"cmd":"hello","protocol":2}
+//
+// Protocol 1 is the same lines without encryption, for scripts on the
+// server's own machine. Only a loopback address can speak it, and only for
+// playback. There the client's hello comes first, with "protocol":1, and the
+// server's hello has no paired. Another machine that tries gets a hello
+// with protocol 2 and an error, and is hung up on. A web page can make a
+// browser send an HTTP request to a server on its machine, with commands as
+// its body, and having to say hello first keeps those out.
+//
+// A client that isn't let in or hasn't said hello after 10 s, or sends a line
+// past 4 KB before that, gets an error and the connection is closed. The
+// server takes 32 connections and answers any more with an error, unencrypted.
+//
+// Pairing, over Noise, with what pairing.odin says about when:
+//
+//     client  {"cmd":"pair","name":"Filip's laptop"}
+//     server  {"type":"pair","step":"wait"}
+//     server  {"type":"pair","step":"commitment","value":"…"}
+//     client  {"cmd":"pair_nonce","value":"…"}
+//     server  {"type":"pair","step":"nonce","value":"…"}
+//     client  {"cmd":"pair_confirm"}
+//     server  {"type":"paired"}
+//
+// The values are 64 hex digits, and both sides make the code from them
+// (channel/pairing.odin). The client sends pair_confirm when its user has
+// said the codes match. paired comes once the server's side has too, and the
+// client pins the server's key then and says hello. Any other end is an error
+// and a closed connection. A client that's paired already can pair again, for
+// when it has forgotten the server. pings come while it waits.
+//
+// A paired client can also give the server a TIDAL login of its own, see
+// login.odin:
+//
+//     {"cmd":"login_begin"}   gets {"type":"login_url","url":"https://login.tidal.com/authorize?…"}
+//     {"cmd":"login_finish","redirect":"https://tidal.com/android/login/auth?code=…"}
+//     {"cmd":"logout"}
+//
+// and is told which login there is after its hello and whenever that changes.
+// state is "none", "checking", "in" or "fake", name whose it is, and message
+// why there's none:
+//
+//     {"type":"login","state":"in","name":"Filip","message":""}
+//
+// `tidalfast-server` itself connects with the server's own key, and is the
+// owner. It needs no hello, gets no statuses, and can also send
+//
+//     {"cmd":"pair_open"}     opens the pairing window until it hangs up. For each code there's
+//                             {"type":"pairing","code":"123456","address":"…","name":"…"}
+//     {"cmd":"pair_answer","ok":true}   and then {"type":"pair_done","ok":true,"message":"","name":"…"}
+//     {"cmd":"clients"}       gets {"type":"clients","clients":[{"client":"…","paired":1790000000,"connected":true,"name":"…"}]}
+//     {"cmd":"forget","client":"…"}
+//
+// Commands each have a "cmd":
 //
 //     {"cmd":"play","index":0,"position":12.5,"paused":false,"items":[
 //         {"id":1001,"title":"…","artist":"…","album":"…","cover":"…","seconds":215,"album_id":7,"track_num":1,
@@ -85,15 +142,8 @@ package server
 // result at once can ignore the statuses that come before the ok. Without an
 // id only an error, a page or a pong is sent.
 //
-// The server sends a hello as soon as a client connects,
-//
-//     {"type":"hello","protocol":1,"name":"Living room","id":"5f0c…"}
-//
-// id stays the same when the server restarts or gets another address or name,
-// and mDNS gives the same one. A server without one leaves it "".
-//
-// and a status once the client has said hello, and then whenever it changes.
-// A client that's slow to read gets only the latest:
+// The server sends a status once the client has said hello, and then
+// whenever it changes. A client that's slow to read gets only the latest:
 //
 //     {"type":"status","state":"playing","advancing":true,"waiting":"","generation":7,"index":37,"place":0,"count":120,
 //      "position":81.204,"duration":215,"volume":0.8,"shuffle":true,"repeat":"off",
@@ -139,14 +189,23 @@ import "core:strings"
 import "core:sync"
 
 import "../audio"
+import "../channel"
 import "../discovery"
 import "../playback"
 import "../tidal"
 
-PROTOCOL :: 1
+PROTOCOL :: 2
 #assert(PROTOCOL == discovery.PROTOCOL)
+#assert(channel.PRELUDE == "TIDALfast 2\n")
+// PROTOCOL_PLAIN is the version without encryption, for programs on the
+// server's own machine.
+PROTOCOL_PLAIN :: 1
 
 HELLO_FIRST :: "The first line has to be a hello: {\"cmd\":\"hello\",\"protocol\":1}"
+HELLO_NEEDED :: "The client has to say hello first: {\"cmd\":\"hello\",\"protocol\":2}"
+PLAIN_REFUSED :: "From another machine this server only speaks protocol 2, which is encrypted. Update TIDALfast."
+PLAIN_LIMITED :: "That command needs the encrypted protocol."
+OWNER_ONLY :: "Only tidalfast-server on the server's own machine can do that."
 HELLO_LATE :: "The hello took too long."
 TOO_MANY_CLIENTS :: "The server has too many connections."
 STALE :: "The queue has changed since that generation."
@@ -168,6 +227,20 @@ WAITING_NETWORK :: "TIDAL can't be reached. Trying again."
 WAITING_LIMIT :: "TIDAL asked the server to slow down. Trying again later."
 WAITING_LOGIN :: "The TIDAL login couldn't be renewed. Trying again."
 WAITING_FAULT :: "TIDAL has a fault. Trying again."
+
+WAITING_SIGNED_OUT :: "The server isn't logged in to TIDAL."
+WAITING_CHECKING :: "The server is logging in to TIDAL."
+
+// The login's messages.
+LOGIN_LOST :: "TIDAL ended the login. Log in again."
+LOGIN_FAILED :: "TIDAL couldn't complete the login."
+LOGIN_ADDRESS :: "That isn't the address of TIDAL's \"Oops\" page. Copy the whole address and try again."
+LOGIN_REFUSED :: "TIDAL didn't accept that address. Log in again for a new one."
+LOGIN_NETWORK :: "The server couldn't reach TIDAL."
+LOGIN_LIMIT :: "TIDAL asked the server to slow down. Try again later."
+LOGIN_KEPT :: "The server couldn't remove the file with its login."
+LOGIN_THERE :: "The server has a login. Log it out first."
+LOGIN_NOT_TAKEN :: "This server doesn't take a login."
 
 // held_text is the waiting text for a request that failed with e and will be
 // tried again.
@@ -194,7 +267,11 @@ MAX_ID :: 1 << 53
 // parse_command reads one line from a client. problem says what's wrong with
 // it, in fixed text, or is "", and cmd then has only the id. Items and
 // indexes go in an arena of their own, which the command carries.
-parse_command :: proc(line: string) -> (cmd: Command, problem: string) {
+// protocol is the one the client may say hello with.
+parse_command :: proc(line: string, protocol := PROTOCOL_PLAIN) -> (cmd: Command, problem: string) {
+	if nested_deep(line) {
+		return {}, "That line isn't a command. It's nested too deep."
+	}
 	// Numbers come as floats: the parser cuts a whole number too big for an
 	// i64 down to some other one.
 	v, err := json.parse(line, .JSON, parse_integers = false, allocator = context.temp_allocator)
@@ -210,20 +287,95 @@ parse_command :: proc(line: string) -> (cmd: Command, problem: string) {
 		}
 		id = n
 	}
-	cmd, problem = parse_kind(obj)
+	cmd, problem = parse_kind(obj, protocol)
 	cmd.id = id
 	return
 }
 
+// nested_deep says whether line has more than 16 objects and lists around
+// something. The JSON parser calls itself for each, and would run out of
+// stack.
 @(private = "file")
-parse_kind :: proc(obj: json.Object) -> (cmd: Command, problem: string) {
+nested_deep :: proc(line: string) -> bool {
+	depth := 0
+	quoted, escaped := false, false
+	for c in transmute([]u8)line {
+		switch {
+		case escaped:
+			escaped = false
+		case quoted:
+			escaped = c == '\\'
+			quoted = c != '"'
+		case c == '"':
+			quoted = true
+		case c == '{' || c == '[':
+			depth += 1
+			if depth > 16 {
+				return true
+			}
+		case c == '}' || c == ']':
+			depth -= 1
+		}
+	}
+	return false
+}
+
+// parse_text is a command with one text field of at most `most` bytes, in an
+// arena of the command's.
+@(private = "file")
+parse_text :: proc(obj: json.Object, kind: Command_Kind, key: string, most: int, needs: string) -> (cmd: Command, problem: string) {
+	s, ok := text(obj, key)
+	if !ok || s == "" || len(s) > most {
+		return {}, needs
+	}
+	cmd.arena = arena_new()
+	if cmd.arena == nil {
+		return {}, NO_MEMORY
+	}
+	cmd.kind = kind
+	cmd.text = strings.clone(s, vmem.arena_allocator(cmd.arena))
+	return cmd, ""
+}
+
+@(private = "file")
+parse_kind :: proc(obj: json.Object, protocol: int) -> (cmd: Command, problem: string) {
 	name, _ := text(obj, "cmd")
 	switch name {
 	case "hello":
 		cmd.kind = .Hello
-		if p, ok := whole(obj, "protocol", MAX_ID); !ok || p != PROTOCOL {
-			return {}, "This server speaks protocol 1."
+		if p, ok := whole(obj, "protocol", MAX_ID); !ok || p != i64(protocol) {
+			return {}, "This server speaks protocol 1." if protocol == PROTOCOL_PLAIN else "This server speaks protocol 2."
 		}
+	case "pair":
+		return parse_text(obj, .Pair, "name", 256, "pair needs the client's name, up to 256 bytes.")
+	case "pair_nonce":
+		cmd.kind = .Pair_Nonce
+		value, _ := text(obj, "value")
+		ok: bool
+		if cmd.nonce, ok = channel.nonce_from_hex(value); !ok {
+			return {}, "pair_nonce needs a value of 64 hex digits."
+		}
+	case "pair_confirm":
+		cmd.kind = .Pair_Confirm
+	case "pair_open":
+		cmd.kind = .Pair_Open
+	case "pair_answer":
+		cmd.kind = .Pair_Answer
+		ok: bool
+		cmd.on, ok = flag(obj, "ok")
+		if !ok || "ok" not_in obj {
+			return {}, "pair_answer needs ok to be true or false."
+		}
+	case "clients":
+		cmd.kind = .Clients
+	case "forget":
+		return parse_text(obj, .Forget, "client", channel.ID_LEN, "forget needs the client's id.")
+	case "login_begin":
+		cmd.kind = .Login_Begin
+	case "login_finish":
+		return parse_text(obj, .Login_Finish, "redirect", 2048, LOGIN_ADDRESS)
+	case "logout":
+		cmd.kind = .Logout
 	case "play":
 		return parse_play(obj)
 	case "pause":
@@ -542,12 +694,40 @@ flag :: proc(obj: json.Object, key: string) -> (b: bool, ok: bool) {
 	return v.(json.Boolean)
 }
 
-hello_line :: proc(srv: ^Server, allocator := context.allocator) -> string {
+// hello_line greets c, whose access says which protocol it speaks.
+hello_line :: proc(srv: ^Server, c: ^Client, allocator := context.allocator) -> string {
 	b := strings.builder_make(allocator)
-	fmt.sbprintf(&b, `{{"type":"hello","protocol":%d,"name":`, PROTOCOL)
+	access := sync.atomic_load(&c.access)
+	fmt.sbprintf(&b, `{{"type":"hello","protocol":%d,"name":`, PROTOCOL_PLAIN if access == .Local else PROTOCOL)
 	write_json_string(&b, srv.opts.name)
 	strings.write_string(&b, `,"id":`)
-	write_json_string(&b, srv.opts.id)
+	write_json_string(&b, srv.id)
+	if access != .Local {
+		fmt.sbprintf(&b, `,"paired":%v`, access != .Unpaired)
+	}
+	strings.write_string(&b, "}\n")
+	return strings.to_string(b)
+}
+
+// login_line says which login the server plays with.
+login_line :: proc(srv: ^Server, allocator := context.allocator) -> string {
+	state := "none"
+	name: playback.Small
+	message: string
+	if srv.opts.fake {
+		state = "fake"
+	} else if l := srv.opts.login; l != nil {
+		sync.guard(&l.mutex)
+		state = "in" if l.state == .In else "checking" if l.state == .Checking else "none"
+		name, message = l.name, l.message
+	} else if srv.opts.session != nil {
+		state = "in"
+	}
+	b := strings.builder_make(allocator)
+	fmt.sbprintf(&b, `{{"type":"login","state":"%s","name":`, state)
+	write_json_string(&b, playback.small_str(&name))
+	strings.write_string(&b, `,"message":`)
+	write_json_string(&b, message)
 	strings.write_string(&b, "}\n")
 	return strings.to_string(b)
 }
@@ -577,7 +757,7 @@ pong_line :: proc(id: Maybe(i64), allocator := context.allocator) -> string {
 	return strings.to_string(b)
 }
 
-@(private = "file")
+@(private)
 write_id :: proc(b: ^strings.Builder, id: Maybe(i64)) {
 	if n, ok := id.?; ok {
 		fmt.sbprintf(b, `,"id":%d`, n)

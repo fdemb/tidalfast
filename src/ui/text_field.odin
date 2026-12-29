@@ -183,7 +183,8 @@ text_field :: proc(id: string, f: ^Text_Field, placeholder: string, width: Size,
 	accessible(b, .Text_Field, placeholder, shown)
 	field_draw(u, b, f, lay, placeholder, shown, focused, caret, height, inset)
 
-	if s.right_clicked && b.key != 0 {
+	// The field's menu would take a dialog's place, and end it.
+	if s.right_clicked && b.key != 0 && !(u.menu_open && u.menu_modal) {
 		field_unmark(f)
 		u.field_menu = b.key
 		open_menu_at_click(FIELD_MENU)

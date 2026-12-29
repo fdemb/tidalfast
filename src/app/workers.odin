@@ -23,6 +23,7 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 
+import "../channel"
 import "../cover"
 import "../jobs"
 import "../playback"
@@ -61,6 +62,7 @@ Job :: struct {
 
 Job_Payload :: union {
 	Restore_Job,
+	Device_Key_Job,
 	Login_Start_Job,
 	Login_Wait_Job,
 	Login_Pkce_Job,
@@ -87,6 +89,9 @@ Profile_Job :: struct {}
 
 // Restore_Job reads the tokens from the Keychain into the session.
 Restore_Job :: struct {}
+
+// Device_Key_Job reads the key servers know us by from the Keychain.
+Device_Key_Job :: struct {}
 
 // Login_Start_Job asks TIDAL for a device code.
 Login_Start_Job :: struct {
@@ -222,6 +227,7 @@ Result :: struct {
 // Result_Payload is what a job of one kind brings back, besides err.
 Result_Payload :: union {
 	Restore_Result,
+	Device_Key_Result,
 	Login_Link, // Login_Start
 	Login_Wait_Result,
 	Sidebar_Result,
@@ -241,6 +247,11 @@ Result_Payload :: union {
 Profile_Result :: struct {
 	name:    Small,
 	picture: Small, // TIDAL's image id, "" for none
+}
+
+Device_Key_Result :: struct {
+	key:  channel.Key,
+	kept: bool,
 }
 
 Restore_Result :: struct {
@@ -604,6 +615,9 @@ run_job :: proc(d: ^Data, job: Job) -> (res: Result) {
 		res.payload = Stream_Result{info = info}
 	case Restore_Job:
 		res.payload = Restore_Result{auth_load(d, &res)}
+	case Device_Key_Job:
+		key, kept := device_key_load(&d.keychain)
+		res.payload = Device_Key_Result{key, kept}
 	case Login_Start_Job:
 		link, err := tidal.login_device_start(s, alloc)
 		if err != nil {

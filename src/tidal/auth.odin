@@ -519,10 +519,10 @@ session_write_file :: proc(s: ^Session, path: string) -> (err: Error) {
 	return write_private_file(path, transmute([]u8)strings.to_string(b))
 }
 
-// Writes data to a new file only the current user can read, then renames it
-// over path. An existing file's permissions never apply to the tokens, and a
-// crash leaves either the old file or the new one.
-@(private = "file")
+// write_private_file writes data to a new file only the current user can
+// read, then renames it over path. An existing file's permissions never
+// apply to a secret in it, and a crash leaves either the old file or the new
+// one.
 write_private_file :: proc(path: string, data: []u8) -> Error {
 	key: u64
 	crypto.rand_bytes(mem.ptr_to_bytes(&key))
@@ -530,7 +530,7 @@ write_private_file :: proc(path: string, data: []u8) -> Error {
 
 	f, oerr := os.open(tmp_path, os.O_WRONLY | os.O_CREATE | os.O_EXCL, {.Read_User, .Write_User})
 	if oerr != nil {
-		return make_error(.Io, "Could not write session file", detail = fmt.tprint(oerr))
+		return make_error(.Io, "Could not write the file", detail = fmt.tprint(oerr))
 	}
 	_, werr := os.write(f, data)
 	if werr == nil {
@@ -546,7 +546,7 @@ write_private_file :: proc(path: string, data: []u8) -> Error {
 	}
 	if werr != nil {
 		_ = os.remove(tmp_path)
-		return make_error(.Io, "Could not write session file", detail = fmt.tprint(werr))
+		return make_error(.Io, "Could not write the file", detail = fmt.tprint(werr))
 	}
 	return nil
 }

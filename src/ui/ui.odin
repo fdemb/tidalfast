@@ -90,6 +90,7 @@ Box_Flag :: enum u32 {
 	Draw_Active_Effects, // active_color fades in while pressed
 	Draw_Hot_Underline, // the label is underlined while hot
 	Text_Input, // a text field: with the focus it takes Return, Space, the arrows and Escape
+	Over_Dialogs, // takes the mouse while a dialog is open, for the window's own buttons
 	Click_On_Release, // clicked on a release over it rather than on the press, for drag sources
 	Window_Drag, // empty titlebar space: a press there moves the window, see drag_regions
 	Draw_Backdrop, // background over a blur of what's under the box, see render.push_backdrop
@@ -147,6 +148,7 @@ Build :: struct {
 	keep_in_window:            bool, // a floating box moved inside the window once its size is known, see fit_floating
 	flip_y:                    f32, // with keep_in_window, where its bottom goes when it doesn't fit below
 	slide:                     f32, // points fit_floating leaves the box short of its place, toward its anchor or flip_y
+	centred:                   bool, // a floating box in the window's middle, see fit_floating
 	above:                     bool, // place above the anchor or flip_y even when it fits below
 	anchor:                    ^Box, // a floating box centred under this one, or above it when there's no room below, see fit_floating
 	id:                        string, // as given; must live until end_frame
@@ -329,6 +331,7 @@ State :: struct {
 	menu_open:      bool,
 	menu_pos:       [2]f32,
 	menu_up:        bool, // the menu's bottom goes at menu_pos, see open_menu
+	menu_modal:     bool, // it's a dialog, see open_dialog
 	menu_cut:       bool, // the closed menu goes without fading out
 	field_menu:     Key, // the text field the open field menu is for
 	menu_built:     bool,
@@ -645,7 +648,9 @@ process_events :: proc(u: ^State, events: []platform.Event, text_bytes: []u8) {
 				// They don't press anything under the mouse. With a menu open
 				// they only close it, as a click outside does.
 				if u.menu_open {
-					close_menu()
+					if !u.menu_modal {
+						close_menu()
+					}
 				} else {
 					u.nav_buttons += {e.button}
 				}
@@ -718,6 +723,11 @@ process_events :: proc(u: ^State, events: []platform.Event, text_bytes: []u8) {
 	if active := u.active[.Left]; active != 0 && hot != active {
 		hot = 0
 	}
+	if u.menu_open && u.menu_modal && hot != 0 {
+		if h, _ := find_hit(u, hot); !h.in_menu && .Over_Dialogs not_in h.flags {
+			hot = 0
+		}
+	}
 	if hot != u.hot {
 		u.hot = hot
 		u.hot_since = u.time
@@ -754,7 +764,12 @@ mouse_pressed :: proc(u: ^State, e: platform.Event) {
 	pos := u.input.mouse
 	if u.menu_open {
 		panel := box_lookup(u, u.menu)
-		if panel == nil || !rect_contains(panel.clip, pos) {
+		if u.menu_modal && (panel == nil || !rect_contains(panel.clip, pos)) {
+			// Only the window's own buttons still work under a dialog.
+			if h, at := find_hit(u, hit_at(u, pos)); at < 0 || .Over_Dialogs not_in h.flags {
+				return
+			}
+		} else if panel == nil || !rect_contains(panel.clip, pos) {
 			// A left click outside an open menu only closes it. A right click
 			// goes on, so it can open another.
 			close_menu()
@@ -830,6 +845,9 @@ key_down :: proc(u: ^State, e: platform.Event) {
 		return
 	case shortcut_for(u, {code = code, modifiers = mods}) != 0:
 		target := shortcut_for(u, {code = code, modifiers = mods})
+		if u.menu_open && u.menu_modal {
+			return
+		}
 		if u.menu_open {
 			close_menu()
 		}
@@ -1206,7 +1224,8 @@ drawn_opacity :: proc(b: ^Box) -> f32 {
 	return b.opacity
 }
 
-// fit_floating places the floating boxes that have an anchor by it, and
+// fit_floating centres a dialog, places the floating boxes that have an anchor
+// by it, and
 // moves those and the ones that keep_in_window into the window, now that
 // their sizes are known: left of the right edge, and up so their bottom is
 // at flip_y when they don't fit below. Placing them while they're built
@@ -1217,7 +1236,9 @@ fit_floating :: proc(u: ^State) {
 	for b := u.floating_root.first; b != nil; b = b.next {
 		pos := [2]f32{b.rect.x, b.rect.y}
 		slide := -b.slide
-		if a := b.anchor; a != nil {
+		if b.centred {
+			pos = {(u.width - b.rect.w) / 2, (u.height - b.rect.h) / 2}
+		} else if a := b.anchor; a != nil {
 			pos.x = a.rect.x + (a.rect.w - b.rect.w) / 2 + b.fixed_pos.x
 			pos.y = a.rect.y + a.rect.h + TOOLTIP_GAP
 			if b.above || pos.y + b.rect.h > u.height - MARGIN {

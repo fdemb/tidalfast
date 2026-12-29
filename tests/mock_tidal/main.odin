@@ -72,6 +72,9 @@
 // followed artists. Any track id from the mock can be added, and it's
 // listed as it is elsewhere.
 //
+// Several logins can stand side by side, as with TIDAL on several devices.
+// Each has tokens of its own, and a refresh ends only the ones it replaces.
+//
 // It never prints tokens or Authorization headers.
 package mock_tidal
 
@@ -127,7 +130,8 @@ Server :: struct {
 	port:          int,
 	mutex:         sync.Mutex,
 	requests:      int,
-	token:         int, // the current access and refresh token number
+	token:         int, // the last access and refresh token number
+	logins:        map[int]bool, // the token number of each login, and whether it's a PKCE one; heap
 	first_poll:    time.Tick,
 	polled:        bool,
 	polls:         int, // of the current code
@@ -137,7 +141,6 @@ Server :: struct {
 	was_revoked:   bool,
 	last_poll:     time.Tick,
 	covers_401:    int, // covers answered 401 since the last device login
-	pkce:          bool, // the current tokens came from the PKCE login
 	pkce_codes:    int,
 	changes:       [len(PLAYLISTS)]int, // /mock/change calls per playlist
 	liked_added:   [dynamic]int, // track ids liked through /mock/change or a POST, oldest first; heap
@@ -414,8 +417,6 @@ route :: proc(req: ^Request) -> Response {
 	sync.mutex_lock(&server.mutex)
 	server.requests += 1
 	n := server.requests
-	token := server.token
-	pkce := server.pkce
 	sync.mutex_unlock(&server.mutex)
 	if n == server.config.rate_limit_at {
 		fmt.println("mock: rate limiting request", n)
@@ -484,12 +485,13 @@ route :: proc(req: ^Request) -> Response {
 		server.was_revoked = true
 	}
 	revoked := server.revoked
+	_, pkce, known := login_of(req.auth, "Bearer mock-", "access-")
 	sync.mutex_unlock(&server.mutex)
 	if revoked {
 		fmt.printfln("mock: request %d, %s %s after the login was revoked, 401", n, req.method, path)
 		return json_response(401, `{"status":401,"subStatus":11002,"userMessage":"Session is not valid"}`)
 	}
-	if req.auth != fmt.tprintf("Bearer mock-%saccess-%d", "pkce-" if pkce else "", token) {
+	if !known {
 		fmt.printfln("mock: request %d, %s %s with a stale or missing token, 401", n, req.method, path)
 		return json_response(401, `{"status":401,"subStatus":11003,"userMessage":"The token has expired. (Expired on time)"}`)
 	}
@@ -727,6 +729,33 @@ route :: proc(req: ^Request) -> Response {
 	return json_response(404, `{"status":404,"userMessage":"Not found"}`)
 }
 
+// login_add makes the next tokens the ones of a login. Hold the mutex.
+login_add :: proc(pkce: bool) {
+	server.token += 1
+	if server.logins == nil {
+		server.logins = make(map[int]bool, runtime.heap_allocator())
+	}
+	server.logins[server.token] = pkce
+}
+
+// login_of finds the login a token belongs to, unless a refresh has replaced
+// the token. Hold the mutex.
+login_of :: proc(token, prefix, kind: string) -> (n: int, pkce, ok: bool) {
+	rest := token
+	if !strings.has_prefix(rest, prefix) {
+		return
+	}
+	rest = rest[len(prefix):]
+	pkce = strings.has_prefix(rest, "pkce-")
+	rest = strings.trim_prefix(rest, "pkce-")
+	if !strings.has_prefix(rest, kind) {
+		return 0, false, false
+	}
+	n = parse_i(rest[len(kind):]) or_return
+	was, known := server.logins[n]
+	return n, pkce, known && was == pkce
+}
+
 token_response :: proc(req: ^Request) -> Response {
 	sync.guard(&server.mutex)
 	switch req.form["grant_type"] {
@@ -752,8 +781,7 @@ token_response :: proc(req: ^Request) -> Response {
 		if time.duration_seconds(time.tick_since(server.first_poll)) < server.config.approve_after {
 			return json_response(400, `{"status":400,"error":"authorization_pending","sub_status":1002,"error_description":"Device Authorization code is not authorized yet"}`)
 		}
-		server.token += 1
-		server.pkce = false
+		login_add(false)
 		server.revoked = false
 		server.api_requests = 0
 		server.covers_401 = 0
@@ -768,8 +796,7 @@ token_response :: proc(req: ^Request) -> Response {
 			fmt.println("mock: PKCE login with a bad code, verifier or redirect, 400")
 			return json_response(400, `{"status":400,"error":"invalid_grant","error_description":"Bad authorization code"}`)
 		}
-		server.token += 1
-		server.pkce = true
+		login_add(true)
 		server.revoked = false
 		server.api_requests = 0
 		fmt.printfln("mock: PKCE login, tokens %d", server.token)
@@ -778,20 +805,22 @@ token_response :: proc(req: ^Request) -> Response {
 			fmt.println("mock: refresh after the login was revoked, 400")
 			return json_response(400, `{"status":400,"error":"invalid_grant","sub_status":11101,"error_description":"Token could not be verified"}`)
 		}
-		if server.pkce && req.form["client_id"] != PKCE_CLIENT_ID {
+		old, pkce, known := login_of(req.form["refresh_token"] or_else "", "mock-", "refresh-")
+		if pkce && req.form["client_id"] != PKCE_CLIENT_ID {
 			fmt.println("mock: PKCE tokens refreshed with another client id, 400")
 			return json_response(400, `{"status":400,"error":"invalid_client","error_description":"Wrong client for this refresh token"}`)
 		}
-		if req.form["refresh_token"] != fmt.tprintf("mock-%srefresh-%d", "pkce-" if server.pkce else "", server.token) {
+		if !known {
 			fmt.println("mock: refresh with an old refresh token, 400")
 			return json_response(400, `{"status":400,"error":"invalid_grant","sub_status":11101,"error_description":"Token could not be verified"}`)
 		}
-		server.token += 1
+		delete_key(&server.logins, old)
+		login_add(pkce)
 		fmt.printfln("mock: refreshed, tokens %d", server.token)
 	case:
 		return json_response(400, `{"status":400,"error":"unsupported_grant_type"}`)
 	}
-	kind := "pkce-" if server.pkce else ""
+	kind := "pkce-" if server.logins[server.token] else ""
 	return json_response(200, fmt.tprintf(`{{"access_token":"mock-%saccess-%d","refresh_token":"mock-%srefresh-%d","token_type":"Bearer","expires_in":%d,"user_id":%d}}`,
 		kind, server.token, kind, server.token, server.config.expires_in, USER_ID))
 }

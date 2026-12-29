@@ -27,6 +27,7 @@ import "core:strings"
 import "core:time"
 
 import "../audio"
+import "../channel"
 import "../playback"
 import "../remote"
 
@@ -38,7 +39,17 @@ REMOTE_RATE :: 44100
 Device :: struct {
 	name:    Small,
 	address: Small, // host:port
-	id:      Small, // the server's own, "" if it has none
+	id:      Small, // made from its key, "" until we've heard it
+	key:     channel.Key, // its public key, from pairing; zero if we aren't paired
+	login:   Device_Login, // its TIDAL login, as it last said
+	account: Small, // and whose that is
+}
+
+Device_Login :: enum u8 {
+	Unknown,
+	None,
+	In,
+	Fake,
 }
 
 // Device_Pick is a choice in the device menu, for the next frame's start.
@@ -136,6 +147,9 @@ Remote :: struct {
 	error:         Small,
 	error_until:   f64,
 	devices:       Devices,
+	pair:          Pair,
+	why:           remote.Why, // why client stopped trying to connect, None while it tries
+	changed:       Small, // the id of a device that had another key
 }
 
 remote_on :: proc(s: ^State) -> bool {
@@ -148,9 +162,14 @@ remote_update :: proc(s: ^State) {
 	if r.error.len > 0 && s.ui.time >= r.error_until {
 		r.error = {}
 	}
+	pair_update(s)
 	if pick := r.pick; pick != nil {
-		r.pick = nil
-		switch_start(s, pick)
+		// The key comes from the Keychain the first time.
+		_, away := pick.(Device)
+		if !away || device_key_ready(&s.data) {
+			r.pick = nil
+			switch_start(s, pick)
+		}
 	}
 	if r.client != nil {
 		active_take(s)
@@ -188,6 +207,8 @@ remote_forget :: proc(r: ^Remote) {
 		error       = r.error,
 		error_until = r.error_until,
 		devices     = r.devices,
+		pair        = r.pair,
+		changed     = r.changed,
 	}
 }
 
@@ -224,7 +245,7 @@ active_take :: proc(s: ^State) {
 	for event in events {
 		switch e in event {
 		case remote.Online:
-			r.online = true
+			r.online, r.why = true, .None
 			// It may be another run of the server, with a queue of its own.
 			r.mirror, r.unfetchable = 0, 0
 			device_met(s, &r.device, e)
@@ -236,6 +257,10 @@ active_take :: proc(s: ^State) {
 			}
 			r.online, r.fetching = false, false
 			r.play, r.volume_id, r.edit = 0, 0, 0
+			if e.final && r.why == .None {
+				r.why = e.why
+				device_trouble(s, r.device, e.why)
+			}
 			if len(r.edits) > 0 {
 				edits_drop(r)
 				remote_error(s, cat("The connection to ", small_str(&r.device.name), " was lost, so its queue may not have changed."))
@@ -249,6 +274,11 @@ active_take :: proc(s: ^State) {
 			}
 			r.fetching = false
 			remote.queue_free(e)
+		case remote.Login:
+			device_login(s, &r.device, e)
+		case remote.Pair_Waiting, remote.Pair_Code, remote.Paired:
+		case remote.Login_Url:
+			remote.event_free(event)
 		}
 	}
 	if st != nil {
@@ -704,7 +734,7 @@ queue_compact :: proc(pb: ^Playback, index: int) -> int {
 
 // Moving playback.
 
-@(private = "file")
+@(private)
 wake_of :: proc(s: ^State) -> proc "c" () {
 	return s.data.wake if s.data.wake != nil else proc "c" () {}
 }
@@ -722,9 +752,17 @@ switch_start :: proc(s: ^State, pick: Device_Pick) {
 		}
 	case Device:
 		if r.client != nil && same_device(&r.device, &p) {
-			if !r.online {
+			switch {
+			case r.online:
+			case r.why != .None:
+				pair_trouble(s, r.device, r.why)
+			case:
 				remote.retry_now(r.client)
 			}
+			return
+		}
+		if !device_paired(&p) {
+			pair_open(s, p, play = true)
 			return
 		}
 		log.infof("app: connecting to \"%s\"", small_str(&p.name))
@@ -732,9 +770,54 @@ switch_start :: proc(s: ^State, pick: Device_Pick) {
 			step   = .Connecting,
 			since  = time.tick_now(),
 			device = p,
-			client = remote.open(small_str(&p.address), {wake = wake_of(s)}),
+			client = remote.open(small_str(&p.address), device_options(s, &p)),
 		}
 	}
+}
+
+// device_options connects to a paired device, and to nothing else at its
+// address.
+@(private = "file")
+device_options :: proc(s: ^State, d: ^Device) -> remote.Options {
+	return {
+		wake = wake_of(s),
+		key  = s.data.device_key.key,
+		pin  = d.key,
+	}
+}
+
+// device_trouble opens the dialog about a device that isn't the one we
+// paired with, or doesn't know us.
+@(private = "file")
+device_trouble :: proc(s: ^State, d: Device, why: remote.Why) {
+	d := d
+	#partial switch why {
+	case .Identity_Changed:
+		s.remote.changed = d.id
+		remote_error(s, cat("The identity of ", device_name(&d), " changed."))
+	case .Not_Paired:
+		remote_error(s, cat(device_name(&d), " isn't paired with this app any more."))
+	case:
+		return
+	}
+	if s.remote.pair.step == .None {
+		pair_trouble(s, d, why)
+	}
+}
+
+// device_adopt connects the device that plays again, after it was paired
+// anew.
+@(private)
+device_adopt :: proc(s: ^State, d: Device) {
+	r := &s.remote
+	d := d
+	if r.client == nil || r.why == .None || r.device.address != d.address {
+		return
+	}
+	remote.close(r.client)
+	r.device, r.why, r.online = d, .None, false
+	r.mirror, r.fetching = 0, false
+	r.client = remote.open(small_str(&d.address), device_options(s, &d))
 }
 
 // switch_end forgets the switch, and hangs up on a device it didn't get to.
@@ -781,8 +864,9 @@ switch_run :: proc(s: ^State) {
 				}
 			case remote.Offline:
 				if !over {
-					reason := e.reason
+					reason, device := e.reason, sw.device
 					switch_failed(s, small_str(&reason))
+					device_trouble(s, device, e.why)
 					over = true
 				}
 			case remote.Answer:
@@ -800,6 +884,13 @@ switch_run :: proc(s: ^State) {
 				over = true
 			case ^remote.Queue:
 				remote.queue_free(e)
+			case remote.Login:
+				if !over {
+					device_login(s, &sw.device, e)
+				}
+			case remote.Pair_Waiting, remote.Pair_Code, remote.Paired:
+			case remote.Login_Url:
+				remote.event_free(event)
 			}
 		}
 		if over {
@@ -1228,6 +1319,12 @@ remote_line :: proc(s: ^State) -> (line: string, fault: bool, again: f64) {
 		return
 	}
 	name := small_str(&r.device.name)
+	#partial switch r.why {
+	case .Identity_Changed:
+		return cat("The identity of ", name, " changed"), true, again
+	case .Not_Paired:
+		return cat("Not paired with ", name), true, again
+	}
 	if !r.online {
 		return cat("Reconnecting to ", name, "…"), true, again
 	}
@@ -1254,12 +1351,20 @@ remote_position_file :: proc(s: ^State) {
 	pb.seek_id = 0
 }
 
-// device_met notes what the server says it's called.
-@(private = "file")
+// device_met notes what a paired server says it's called.
+@(private)
 device_met :: proc(s: ^State, d: ^Device, hello: remote.Online) {
 	if hello.name.len > 0 {
 		d.name = hello.name
 	}
 	d.id = hello.id
-	devices_remember(s, d^)
+	// One forgotten since stays so.
+	if known := device_known(s, d); known != nil {
+		moved := known^
+		moved.name, moved.id = d.name, d.id
+		devices_remember(s, moved)
+	}
+	if s.remote.changed == d.id {
+		s.remote.changed = {}
+	}
 }

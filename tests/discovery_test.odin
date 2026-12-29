@@ -6,6 +6,7 @@ import "core:net"
 import "core:testing"
 import "core:time"
 
+import "../src/channel"
 import "../src/discovery"
 import "../src/playback"
 
@@ -14,7 +15,7 @@ living_room := discovery.Announced {
 	label = `Living.room \ é`,
 	host  = "tidalfast-abc.local",
 	port  = 7700,
-	txt   = []string{"protocol=1", "id=abc"},
+	txt   = []string{"protocol=2", "id=abc"},
 }
 
 @(private = "file")
@@ -159,7 +160,7 @@ mdns_cache_asks_and_forgets :: proc(t: ^testing.T) {
 	// One that speaks another protocol isn't listed.
 	c^ = {}
 	sv := living_room
-	sv.txt = []string{"protocol=2", "id=abc"}
+	sv.txt = []string{"protocol=3", "id=abc"}
 	p = answer_of(&sv)
 	discovery.cache_take(c, &p, now)
 	testing.expect_value(t, listed(c), "")
@@ -210,7 +211,7 @@ server_is_found_over_mdns :: proc(t: ^testing.T) {
 		if sent != nil {
 			return // no route for multicast at all, as in a network namespace
 		}
-		r, ok := server_start({name = "Den", id = "den-1", fake = true, volume = 1, announce = true, mdns = opts})
+		r, ok := server_start({name = "Den", fake = true, volume = 1, announce = true, mdns = opts})
 		testing.expect(t, ok)
 		if !ok {
 			return
@@ -235,10 +236,10 @@ server_is_found_over_mdns :: proc(t: ^testing.T) {
 		}
 		testing.expect(t, wait(b, list[:], 1), "it's found")
 		testing.expect_value(t, playback.small_str(&list[0].name), "Den")
-		testing.expect_value(t, playback.small_str(&list[0].id), "den-1")
+		testing.expect_value(t, playback.small_str(&list[0].id), channel.key_id(key_public(SERVER_KEY), context.temp_allocator))
 		testing.expect_value(t, playback.small_str(&list[0].address), fmt.tprintf("127.0.0.1:%d", r.srv.port))
 
-		second, ok2 := server_start({name = "Den", id = "den-2", fake = true, volume = 1, announce = true, mdns = opts})
+		second, ok2 := server_start({name = "Den", key = channel.Key{0 ..= 31 = 0x52}, fake = true, volume = 1, announce = true, mdns = opts})
 		testing.expect(t, ok2)
 		if ok2 {
 			testing.expect(t, wait(b, list[:], 2), "the second is found")

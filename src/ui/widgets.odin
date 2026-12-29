@@ -15,6 +15,7 @@ MENU_PAD :: 5 // between the panel's edge and its items
 MENU_ITEM_H :: 30
 MENU_ITEM_PAD :: 9 // between an item's ends and what's in it
 MENU_ICON :: 16
+SCRIM :: 0.5 // how dark a dialog makes the window behind it
 MENU_SLIDE :: 6 // points an opening menu moves away from where it was opened
 MENU_SLIDE_TIME :: 0.16 // seconds that takes
 MENU_FADE_IN :: 0.07 // shorter than the slide, so what's under it doesn't show through for long
@@ -394,6 +395,7 @@ open_menu :: proc(id: string, pos: [2]f32, up := false) {
 	u.menu_open = true
 	u.menu_pos = pos
 	u.menu_up = up
+	u.menu_modal = false
 	u.menu_cut = false
 	// One still open or fading out somewhere else starts over here.
 	if b := box_lookup(u, u.menu); b != nil {
@@ -402,6 +404,15 @@ open_menu :: proc(id: string, pos: [2]f32, up := false) {
 	u.menu_focus_new = u.key_click != 0
 	u.menu_lit = 0
 	u.focus = 0
+}
+
+// open_dialog opens the menu id as a dialog: in the window's middle, over
+// everything else, which dims. Only Escape and close_menu close it, as a
+// click outside would lose what it's in the middle of. Build it with menu,
+// and with buttons in place of menu_item.
+open_dialog :: proc(id: string) {
+	open_menu(id, {})
+	ctx.menu_modal = true
 }
 
 // close_menu closes the open menu, which fades out unless at_once, for when
@@ -458,6 +469,11 @@ menu :: proc(id: string, width: f32 = 220) -> bool {
 	style_push()^ = STYLE_DEFAULT
 	// A menu fading out takes no input.
 	flags := Box_Flags{.Clickable, .Draw_Background, .Draw_Border, .Draw_Shadow, .Floating_X, .Floating_Y}
+	scrim: ^Box
+	if u.menu_modal {
+		set_next_background({0, 0, 0, SCRIM})
+		scrim = box_make("", {.Draw_Background, .Floating_X, .Floating_Y}, px(u.width), px(u.height))
+	}
 	if !u.menu_open {
 		flags += {.Disabled}
 	}
@@ -469,7 +485,7 @@ menu :: proc(id: string, width: f32 = 220) -> bool {
 	b.gradient = MENU_BACKGROUND_END
 	b.child_axis = .Y
 	b.pad = MENU_PAD
-	accessible(b, .Menu, "")
+	accessible(b, .Group if u.menu_modal else .Menu, "")
 	b.open_t = step_fade(u, b.open_t, u.menu_open, MENU_FADE_IN, MENU_FADE_OUT)
 	if u.menu_open {
 		b.slide_t = step_fade(u, b.slide_t, true, MENU_SLIDE_TIME, MENU_SLIDE_TIME)
@@ -485,11 +501,15 @@ menu :: proc(id: string, width: f32 = 220) -> bool {
 	// in from pos, fast and then slower, and fades out where it is.
 	left := 1 - b.slide_t
 	b.fixed_pos = u.menu_pos
-	b.slide = MENU_SLIDE * left * left * left
+	b.slide = MENU_SLIDE * left * left * left if !u.menu_modal else 0
 	b.keep_in_window = true
+	b.centred = u.menu_modal
 	b.above = u.menu_up
 	b.flip_y = b.fixed_pos.y
 	b.opacity = math.smoothstep(f32(0), 1, b.open_t)
+	if scrim != nil {
+		scrim.opacity = b.opacity
+	}
 	push_parent(b)
 	return true
 }
@@ -509,7 +529,7 @@ menu_item :: proc(id: string, icon := "", enabled := true, checked: Maybe(bool) 
 	b := box_make(id, flags, fill(), px(MENU_ITEM_H))
 	b.opacity = 1 if enabled else 0.35
 	on, checks := checked.?
-	accessible(b, .Menu_Item, b.label, ("On" if on else "Off") if checks else note)
+	accessible(b, .Menu_Item, b.label, "On" if on else note if note != "" else "Off" if checks else "")
 	{
 		parent(b)
 		spacer(px(MENU_ITEM_PAD))

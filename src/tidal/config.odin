@@ -87,6 +87,11 @@ Config :: struct {
 	timeout_seconds:     int,
 }
 
+// PKCE_AUTH is TIDAL's page for a PKCE login, and PKCE_REDIRECT the one it
+// ends on.
+PKCE_AUTH :: "https://login.tidal.com/authorize"
+PKCE_REDIRECT :: "https://tidal.com/android/login/auth"
+
 // config_make builds a Config with TIDAL's endpoints, the OAuth clients and
 // fresh PKCE state. Generated strings are allocated with allocator.
 config_make :: proc(
@@ -100,7 +105,7 @@ config_make :: proc(
 	c := Config {
 		api_oauth2_token    = "https://auth.tidal.com/v1/oauth2/token",
 		api_device_auth     = "https://auth.tidal.com/v1/oauth2/device_authorization",
-		api_pkce_auth       = "https://login.tidal.com/authorize",
+		api_pkce_auth       = PKCE_AUTH,
 		api_v1_location     = "https://api.tidal.com/v1/",
 		api_v2_location     = "https://api.tidal.com/v2/",
 		openapi_v2_location = "https://openapi.tidal.com/v2/",
@@ -110,7 +115,7 @@ config_make :: proc(
 		video_url_origin    = "https://resources.tidal.com/videos/%s/origin.mp4",
 		listen_base_url     = "https://listen.tidal.com",
 		share_base_url      = "https://tidal.com/browse",
-		pkce_uri_redirect   = "https://tidal.com/android/login/auth",
+		pkce_uri_redirect   = PKCE_REDIRECT,
 		quality             = quality,
 		video_quality       = video_quality,
 		alac                = alac,

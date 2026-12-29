@@ -1,7 +1,9 @@
 #+build linux, darwin
 package sys
 
+import "core:c"
 import "core:os"
+import "core:strings"
 import "core:sys/posix"
 
 when ODIN_OS == .Darwin {
@@ -96,4 +98,13 @@ write_stderr :: proc "contextless" (b: []byte) {
 // quit asks the shell to quit the way Ctrl-C does, so the app's shutdown runs.
 quit :: proc "contextless" () {
 	posix.kill(posix.getpid(), .SIGTERM)
+}
+
+// host_name is this machine's name, or "".
+host_name :: proc(allocator := context.allocator) -> string {
+	buf: [256]u8
+	if posix.gethostname(cast([^]c.char)&buf[0], len(buf) - 1) != .OK {
+		return ""
+	}
+	return strings.clone_from_cstring(cstring(&buf[0]), allocator)
 }

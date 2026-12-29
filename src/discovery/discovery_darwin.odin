@@ -244,11 +244,11 @@ os_announce :: proc(sv: Service, opts: Options) -> ^Announcer {
 		log.info("server: announcing it on every network, though it listens on one address")
 	}
 	txt := strings.builder_make(context.temp_allocator)
-	for e in ([]string{"protocol=1", strings.concatenate({"id=", label_cut(sv.id, 100)}, context.temp_allocator)}) {
+	for e in ([]string{"protocol=2", strings.concatenate({"id=", label_cut(sv.id, 100)}, context.temp_allocator)}) {
 		strings.write_byte(&txt, u8(len(e)))
 		strings.write_string(&txt, e)
 	}
-	#assert(PROTOCOL == 1)
+	#assert(PROTOCOL == 2)
 	name := strings.clone_to_cstring(label_cut(sv.name, MAX_LABEL), context.temp_allocator)
 	ref: Ref
 	// The daemon picks another name if this one is taken, and without a

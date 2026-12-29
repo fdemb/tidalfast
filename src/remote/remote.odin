@@ -1,6 +1,7 @@
 // Package remote is a client of tidalfast-server: it keeps a connection to
 // one, sends it commands and hands back its statuses. The protocol is at the
-// top of src/server/protocol.odin.
+// top of src/server/protocol.odin. Everything goes over a src/channel, and
+// never any other way: a server that doesn't have the pinned key is an error.
 //
 // A Client has two threads. The reader connects, reads lines and connects
 // again when the connection drops, and the writer sends the commands. Every
@@ -19,6 +20,7 @@ import "core:thread"
 import "core:time"
 
 import "../audio"
+import "../channel"
 import "../playback"
 import "../server"
 
@@ -29,6 +31,12 @@ Small :: playback.Small
 
 Options :: struct {
 	wake:         proc "c" (), // called from the threads
+	key:          channel.Key, // our private key
+	pin:          Maybe(channel.Key), // the server's public key, from when they paired
+	// With pair it pairs with whichever server is at the address, and pins
+	// its key if that works. name is what the server calls us.
+	pair:         bool,
+	name:         string,
 	// For tests; 0 is SILENCE, ANSWER_WAIT and RETRY_FIRST.
 	silence:      time.Duration,
 	answer_wait:  time.Duration,
@@ -83,13 +91,63 @@ Queue :: struct {
 // Online is a connection made, once the server has said hello.
 Online :: struct {
 	name: Small,
-	id:   Small,
+	id:   Small, // its key's channel.key_id
 }
 
 // Offline is a connection lost or not made. Commands without an answer yet
-// may or may not have run, and the client is trying again.
+// may or may not have run. The client is trying again, or with final waits
+// for retry_now.
 Offline :: struct {
 	reason: Small,
+	why:    Why,
+	final:  bool,
+}
+
+Why :: enum u8 {
+	None,
+	Unreachable,
+	Lost,
+	Not_A_Server,
+	Other_Version,
+	Too_Many,
+	Identity_Changed, // it doesn't have the pinned key
+	Not_Paired, // it doesn't know us, or we don't know it
+	Pair_Failed,
+}
+
+// Pair_Waiting is the server waiting for someone to let clients pair there.
+Pair_Waiting :: struct {}
+
+// Pair_Code is the code the server shows too, if nobody is in between. The
+// user compares them, and pair_confirm says they match.
+Pair_Code :: struct {
+	code: channel.Code,
+}
+
+// Paired is both sides having agreed. Online follows.
+Paired :: struct {
+	key: channel.Key, // the server's, to pin
+}
+
+// Login is the TIDAL login the server plays with. It comes after Online and
+// when it changes.
+Login :: struct {
+	state:   Login_State,
+	name:    Small, // whose it is
+	message: Small, // why there's none
+}
+
+Login_State :: enum u8 {
+	None,
+	Checking,
+	In,
+	Fake, // it plays test tones
+}
+
+// Login_Url is login_begin's answer.
+Login_Url :: struct {
+	id:  i64,
+	url: string, // heap
 }
 
 // Answer is what came of command id.
@@ -101,12 +159,27 @@ Answer :: struct {
 	message:    Small, // failed: why
 }
 
-// Event is what happened, for take. The queue is the taker's to free.
+// Event is what happened, for take. The queue and the URL are the taker's to
+// free, see event_free.
 Event :: union {
 	Online,
 	Offline,
 	Answer,
 	^Queue,
+	Pair_Waiting,
+	Pair_Code,
+	Paired,
+	Login,
+	Login_Url,
+}
+
+event_free :: proc(e: Event) {
+	#partial switch v in e {
+	case ^Queue:
+		queue_free(v)
+	case Login_Url:
+		delete(v.url, runtime.heap_allocator())
+	}
 }
 
 // Message is a command for the writer. One with a queue is encoded there,
@@ -115,6 +188,14 @@ Event :: union {
 Message :: struct {
 	text:   string, // heap; for a queue, the line up to its items
 	queue:  ^Queue,
+}
+
+Pair_Step :: enum u8 {
+	None,
+	Asked,
+	Committed, // the server is bound to its nonce, and has ours
+	Compare, // the user has the code
+	Confirmed, // and said it matches
 }
 
 Client :: struct {
@@ -129,7 +210,11 @@ Client :: struct {
 	hurry:       bool, // retry_now
 	socket:      net.TCP_Socket,
 	connected:   bool, // socket is open
-	greeted:     bool, // and the server has said hello
+	writable:    bool, // and the handshake is done, so the writer may use link
+	greeted:     bool, // and the server has let us in
+	link:        channel.Channel,
+	pair_step:   Pair_Step,
+	server_name: Small, // from its hello
 	sending:     bool, // the writer is sending on socket without the mutex
 	sent:        sync.Cond, // for the reader: sending ended
 	out:         [dynamic]Message,
@@ -144,6 +229,8 @@ Client :: struct {
 	// The reader's.
 	fetched:     ^Queue, // the pages so far
 	placed:      int, // items in fetched
+	commitment:  channel.Nonce, // the server's
+	nonce:       channel.Nonce, // ours
 }
 
 // open starts connecting to the server at address, a host and a port.
@@ -160,6 +247,7 @@ open :: proc(address: string, opts: Options) -> ^Client {
 	if c.opts.retry_first <= 0 {
 		c.opts.retry_first = RETRY_FIRST
 	}
+	c.opts.name = strings.clone(opts.name)
 	c.address = strings.clone(address)
 	c.out = make([dynamic]Message)
 	c.events = make([dynamic]Event)
@@ -200,9 +288,7 @@ release :: proc(c: ^Client) {
 	heap := runtime.heap_allocator()
 	drop_messages(c)
 	for e in c.events {
-		if q, ok := e.(^Queue); ok {
-			queue_free(q)
-		}
+		event_free(e)
 	}
 	status_free(c.fresh)
 	status_free(c.held)
@@ -210,6 +296,8 @@ release :: proc(c: ^Client) {
 	delete(c.out)
 	delete(c.events)
 	delete(c.address, heap)
+	delete(c.opts.name, heap)
+	channel.key_wipe(&c.opts.key)
 	free(c, heap)
 }
 
@@ -302,6 +390,32 @@ insert :: proc(c: ^Client, q: ^Queue, generation: u64, at: Maybe(int)) -> i64 {
 remove :: proc(c: ^Client, generation: u64, index: int) -> i64 {
 	a, b: [64]u8
 	return post(c, {`"cmd":"remove","generation":`, whole(a[:], i64(generation)), `,"indexes":[`, whole(b[:], i64(index)), `]`})
+}
+
+// pair_confirm says that the user has seen the same code on both sides.
+pair_confirm :: proc(c: ^Client) {
+	sync.guard(&c.mutex)
+	if c.pair_step == .Compare {
+		c.pair_step = .Confirmed
+		enqueue_line(c, `{"cmd":"pair_confirm"}`)
+	}
+}
+
+// login_begin asks for the address where the user can log in to TIDAL for
+// the server, which comes as a Login_Url. login_finish gives the server the
+// one TIDAL ends on.
+login_begin :: proc(c: ^Client) -> i64 {
+	return command(c, "login_begin")
+}
+
+login_finish :: proc(c: ^Client, redirect: string) -> i64 {
+	b := strings.builder_make(context.temp_allocator)
+	server.write_json_string(&b, redirect)
+	return post(c, {`"cmd":"login_finish","redirect":`, strings.to_string(b)})
+}
+
+logout :: proc(c: ^Client) -> i64 {
+	return command(c, "logout")
 }
 
 // fetch_queue asks for the server's whole queue, which comes as a ^Queue

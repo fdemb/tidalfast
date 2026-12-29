@@ -7,32 +7,43 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
+import "../src/channel"
 import "../src/playback"
 import "../src/remote"
 import "../src/server"
 
 // The client of src/remote against a tidalfast-server in this process.
 
-@(private = "file")
 no_wake :: proc "c" () {}
 
 // Remote_Peer is a client and everything it has heard.
-@(private = "file")
 Remote_Peer :: struct {
 	c:       ^remote.Client,
 	online:  int,
 	offline: int,
 	hello:   remote.Online,
 	reason:  remote.Small,
+	why:     remote.Why,
+	final:   bool,
+	waiting: bool,
+	code:    Maybe(channel.Code),
+	paired:  Maybe(channel.Key),
+	login:   Maybe(remote.Login),
+	url:     string, // temporary allocator
 	answers: [dynamic]remote.Answer,
 	status:  ^remote.Status,
 	queue:   ^remote.Queue,
 }
 
-@(private = "file")
 peer_open :: proc(address: string, opts: remote.Options = {}) -> (p: Remote_Peer) {
 	opts := opts
 	opts.wake = no_wake
+	if opts.key == {} {
+		opts.key = CLIENT_KEY
+	}
+	if opts.pin == nil && !opts.pair {
+		opts.pin = key_public(SERVER_KEY)
+	}
 	if opts.retry_first == 0 {
 		opts.retry_first = 20 * time.Millisecond
 	}
@@ -41,7 +52,6 @@ peer_open :: proc(address: string, opts: remote.Options = {}) -> (p: Remote_Peer
 	return
 }
 
-@(private = "file")
 peer_close :: proc(p: ^Remote_Peer) {
 	remote.close(p.c, wait = true)
 	remote.status_free(p.status)
@@ -49,12 +59,10 @@ peer_close :: proc(p: ^Remote_Peer) {
 	delete(p.answers)
 }
 
-@(private = "file")
 peer_at :: proc(r: ^Running, opts: remote.Options = {}) -> Remote_Peer {
 	return peer_open(fmt.tprintf("127.0.0.1:%d", r.srv.port), opts)
 }
 
-@(private = "file")
 peer_take :: proc(p: ^Remote_Peer) {
 	events, st := remote.take(p.c)
 	for e in events {
@@ -64,12 +72,23 @@ peer_take :: proc(p: ^Remote_Peer) {
 			p.hello = v
 		case remote.Offline:
 			p.offline += 1
-			p.reason = v.reason
+			p.reason, p.why, p.final = v.reason, v.why, v.final
 		case remote.Answer:
 			append(&p.answers, v)
 		case ^remote.Queue:
 			remote.queue_free(p.queue)
 			p.queue = v
+		case remote.Pair_Waiting:
+			p.waiting = true
+		case remote.Pair_Code:
+			p.code = v.code
+		case remote.Paired:
+			p.paired = v.key
+		case remote.Login:
+			p.login = v
+		case remote.Login_Url:
+			p.url = strings.clone(v.url, context.temp_allocator)
+			remote.event_free(e)
 		}
 	}
 	if st != nil {
@@ -79,7 +98,6 @@ peer_take :: proc(p: ^Remote_Peer) {
 }
 
 // peer_until takes what comes until done says yes, for up to 5 s.
-@(private = "file")
 peer_until :: proc(p: ^Remote_Peer, done: proc(p: ^Remote_Peer) -> bool) -> bool {
 	start := time.tick_now()
 	for time.tick_since(start) < 5 * time.Second {
@@ -92,7 +110,6 @@ peer_until :: proc(p: ^Remote_Peer, done: proc(p: ^Remote_Peer) -> bool) -> bool
 	return false
 }
 
-@(private = "file")
 peer_answer :: proc(p: ^Remote_Peer, id: i64) -> (a: remote.Answer, ok: bool) {
 	start := time.tick_now()
 	for time.tick_since(start) < 5 * time.Second {
@@ -107,12 +124,10 @@ peer_answer :: proc(p: ^Remote_Peer, id: i64) -> (a: remote.Answer, ok: bool) {
 	return {}, false
 }
 
-@(private = "file")
 has_status :: proc(p: ^Remote_Peer) -> bool {
 	return p.status != nil
 }
 
-@(private = "file")
 advancing :: proc(p: ^Remote_Peer) -> bool {
 	return p.status != nil && p.status.advancing
 }
@@ -139,7 +154,7 @@ ids_of :: proc(q: ^remote.Queue) -> []i64 {
 // it sent it, artists and all.
 @(test)
 remote_plays_and_controls :: proc(t: ^testing.T) {
-	r, ok := server_start({name = "Kitchen", id = "abc123", fake = true, volume = 0.5})
+	r, ok := server_start({name = "Kitchen", fake = true, volume = 0.5})
 	testing.expect(t, ok)
 	if !ok {
 		return
@@ -149,7 +164,7 @@ remote_plays_and_controls :: proc(t: ^testing.T) {
 	defer peer_close(&p)
 	testing.expect(t, peer_until(&p, has_status), "it connects")
 	testing.expect_value(t, playback.small_str(&p.hello.name), "Kitchen")
-	testing.expect_value(t, playback.small_str(&p.hello.id), "abc123")
+	testing.expect_value(t, playback.small_str(&p.hello.id), channel.key_id(key_public(SERVER_KEY), context.temp_allocator))
 	if p.status == nil {
 		return
 	}
@@ -331,7 +346,7 @@ remote_connects_again :: proc(t: ^testing.T) {
 // given up on once a command has waited.
 @(test)
 remote_gives_up_on_a_silent_server :: proc(t: ^testing.T) {
-	silent_server(t, `{"type":"hello","protocol":1,"name":"Silent","id":""}` + "\n", proc(t: ^testing.T, address: string) {
+	silent_server(t, "", proc(t: ^testing.T, address: string) {
 		p := peer_open(address, {answer_wait = 150 * time.Millisecond, retry_first = time.Minute})
 		defer peer_close(&p)
 		testing.expect(t, peer_until(&p, proc(p: ^Remote_Peer) -> bool {return p.online == 1}))
@@ -346,7 +361,8 @@ remote_says_what_is_wrong_with_a_server :: proc(t: ^testing.T) {
 	@(static) reason: string
 	for c in ([][2]string{
 		{"HTTP/1.1 400 Bad Request\r\n\r\n", remote.NOT_A_SERVER},
-		{`{"type":"hello","protocol":2,"name":"Later"}` + "\n", remote.OTHER_PROTOCOL},
+		{`{"type":"hello","protocol":1,"name":"Earlier","id":""}` + "\n", remote.OTHER_PROTOCOL},
+		{"TIDALfast 3\n", remote.OTHER_PROTOCOL},
 		{`{"type":"error","message":"` + server.TOO_MANY_CLIENTS + `"}` + "\n", server.TOO_MANY_CLIENTS},
 		{`[1,2]` + "\n", remote.NOT_A_SERVER},
 	}) {
@@ -360,7 +376,8 @@ remote_says_what_is_wrong_with_a_server :: proc(t: ^testing.T) {
 	}
 }
 
-// silent_server takes one connection, sends it text, and nothing more.
+// silent_server takes one connection, sends it text, and nothing more. With
+// "" it makes the handshake and says hello instead.
 @(private = "file")
 silent_server :: proc(t: ^testing.T, text: string, body: proc(t: ^testing.T, address: string)) {
 	Silent :: struct {
@@ -377,6 +394,16 @@ silent_server :: proc(t: ^testing.T, text: string, body: proc(t: ^testing.T, add
 			return
 		}
 		defer net.close(sock)
+		if s.text == "" {
+			key := SERVER_KEY
+			ch: channel.Channel
+			if _, bad := channel.greeting(sock); bad != .None || channel.accept(&ch, sock, &key) != .None {
+				return
+			}
+			defer channel.destroy(&ch)
+			hello := `{"type":"hello","protocol":2,"name":"Silent","id":"","paired":true}` + "\n"
+			channel.write(&ch, transmute([]u8)hello)
+		}
 		net.send_tcp(sock, transmute([]u8)s.text)
 		if strings.has_prefix(s.text, "HTTP") {
 			return

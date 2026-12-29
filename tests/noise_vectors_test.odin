@@ -1,0 +1,116 @@
+package tidal_tests
+
+import "core:crypto/ecdh"
+import "core:crypto/noise"
+import "core:encoding/hex"
+import "core:testing"
+
+import "../src/channel"
+
+// The published test vectors for channel.PROTOCOL_NAME, from cacophony
+// (github.com/haskell-cryptography/cacophony, vectors/cacophony.txt) and snow
+// (github.com/mcginty/snow, tests/vectors/snow.txt). The first three messages
+// are the handshake, and the rest go one way and the other in turn.
+
+@(private = "file")
+Noise_Vector :: struct {
+	from, prologue:                 string,
+	init_static, init_ephemeral:    string,
+	resp_static, resp_ephemeral:    string,
+	hash:                           string, // "" if the vector has none
+	messages:                       [][2]string, // payload, ciphertext
+}
+
+@(private = "file")
+noise_vectors := []Noise_Vector {
+	{
+		from           = "cacophony",
+		prologue       = "4a6f686e2047616c74",
+		init_static    = "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+		init_ephemeral = "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+		resp_static    = "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+		resp_ephemeral = "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+		hash           = "6c4c56cf71612f72d05ceb96c0155e6f4ea54a26b504c93de632a2db4a49d200",
+		messages       = {
+			{"4c756477696720766f6e204d69736573", "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573"},
+			{"4d757272617920526f746862617264", "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088437c365eb362a1c991b0557fe8a7fb187d99346765d93ec63db6c1b01504ebeec55a2298d2dbff80eff034d20595153f63a196a6cead1e11b2bb13e336fa13616dd3e8b0a070c882ed3f1a78c7c06c93"},
+			{"462e20412e20486179656b", "46c3307de83b014258717d97781c1f50936d8b7d50c0722a1739654d10392d415b670c114f79b9a4f80541570f77ce88802efa4220cff733e7b5668ba38059ec904b4b8eef9448085faf51"},
+			{"4361726c204d656e676572", "d5e83adfaac5dc324a68f1862df54549e56d209fba707205f328b2"},
+			{"4a65616e2d426170746973746520536179", "d102c9029b1f55c788f561ba7737afbccef9c9f1bf2f238167fd40ba9c1c134867"},
+			{"457567656e2042f6686d20766f6e2042617765726b", "cb1ce80960382c6d5d5e740ffb724d1432f0310b200fb6f8424120f506092744baa415e155"},
+		},
+	},
+	{
+		from           = "snow",
+		prologue       = "5468657265206973206e6f20726967687420616e642077726f6e672e2054686572652773206f6e6c792066756e20616e6420626f72696e672e",
+		init_static    = "8a3165449030548b6fbea439622cf8eccfda9098360f497381f1fc4b239cc629",
+		init_ephemeral = "868b61a52b9891cb69a723b53834e97cf34a0d65937fcf6ba89a945e22a624e0",
+		resp_static    = "4b29748ce2d03e99813d870c67691402a1f5e09cfded4ccb55111a7aa407ed3b",
+		resp_ephemeral = "256bdfc5df09e6fc9ff7b31d670a9fbdae5ae5b9f989dba907e77823529c528e",
+		hash           = "",
+		messages       = {
+			{"c0a708f1b57fb2ff42e901cce5871b2a51ff801c067eafcb03d0d7b201340527", "063bf5a9800084985cb20a711ff8efb4f355eff3df009e8c26e0ecb7affae336c0a708f1b57fb2ff42e901cce5871b2a51ff801c067eafcb03d0d7b201340527"},
+			{"7aa1a8a592db2e6456694064f6564c006f8b2b2481af05036992b088556f3047", "36c8607da3294b23a7aa3a6ac9ee0650838c0e1fb8849978896f9903b330d9035b08d1a88cb80ea36d06c7ed96b3a6c3c648be604bcebfd82f6cbd79763785003d95c4f29c5104d40121c987aef5b4a485a59238136e732d12193b6b6aa556ae1cecd4a39e4259bc804fa8d8016e5de4be3c2d6e75a75f5fa0cbff614b8cdd88"},
+			{"c51d9b0d96e14f167e83c5154b2daff194ef59a9c09ad818c35ee7c5f476c3ef", "a5a0d7616374f0a6caff8171c8a6efeebe12a5de59aa9248db14dd9f620b847ad2d752f065d1275990e1716b6bcf6297646145a5950a99e035d302b46a4d9ed5a852cda3490454721cd77dc4b38ac42eda2f03048d173d70797b618400149131"},
+			{"05b9f78b805e8b0cef7230075fe3ccba3058935be39a7d3bc89e3d07f5eeb06a", "a081a0816332fba78faca67c86d1e3110576e461825f40c55130778ad39a08a03b96c292bb861cabff6839be8b4e96b2"},
+			{"0fb0b0a35d88f162ebd9430681ed4e70f8dda8ae2ce170d0a8284d0676207f84", "44982688c83a5af167cb3bd3b622993481e4ec1e6944c66ae1b92fcfb934792cecf9228672fdf1a3428d75e1af8f3899"},
+		},
+	},
+}
+
+@(test)
+noise_matches_the_published_vectors :: proc(t: ^testing.T) {
+	bytes :: proc(s: string) -> []u8 {
+		b, _ := hex.decode(transmute([]u8)s, context.temp_allocator)
+		return b
+	}
+	private :: proc(s: string) -> (k: ecdh.Private_Key) {
+		ok := ecdh.private_key_set_bytes(&k, .X25519, bytes(s))
+		assert(ok)
+		return
+	}
+	testing.expect_value(t, len(noise_vectors), 2)
+	for v in noise_vectors {
+		sides: [2]noise.Handshake_State // the initiator, then the responder
+		statics := [2]ecdh.Private_Key{private(v.init_static), private(v.resp_static)}
+		ephemerals := [2]ecdh.Private_Key{private(v.init_ephemeral), private(v.resp_ephemeral)}
+		for &hs, i in sides {
+			testing.expect_value(t, noise.handshake_init(&hs, i == 0, bytes(v.prologue), &statics[i], nil, channel.PROTOCOL_NAME, nil, &ephemerals[i]), noise.Status.Ok)
+		}
+		states: [2]noise.Cipher_States
+		for m, i in v.messages {
+			from, to := i % 2, 1 - i % 2
+			sent, got: []u8
+			status: noise.Status
+			if i < 3 {
+				want := noise.Status.Handshake_Complete if i == 2 else .Handshake_Pending
+				sent, status = noise.handshake_write_message(&sides[from], bytes(m[0]), nil, context.temp_allocator)
+				testing.expect_value(t, status, want)
+				got, status = noise.handshake_read_message(&sides[to], sent, nil, context.temp_allocator)
+				testing.expect_value(t, status, want)
+			} else {
+				sent, status = noise.seal_message(&states[from], nil, bytes(m[0]), nil, context.temp_allocator)
+				testing.expect_value(t, status, noise.Status.Ok)
+				got, status = noise.open_message(&states[to], nil, sent, nil, context.temp_allocator)
+				testing.expect_value(t, status, noise.Status.Ok)
+			}
+			testing.expectf(t, string(hex.encode(sent, context.temp_allocator) or_else nil) == m[1], "%s: message %d", v.from, i)
+			testing.expectf(t, string(got) == string(bytes(m[0])), "%s: payload %d", v.from, i)
+			if i != 2 {
+				continue
+			}
+			for &hs, side in sides {
+				h, _ := noise.handshake_hash(&hs)
+				if v.hash != "" {
+					testing.expectf(t, string(hex.encode(h, context.temp_allocator) or_else nil) == v.hash, "%s: the handshake hash", v.from)
+				}
+				rs, _ := noise.handshake_peer_identity(&hs)
+				theirs, want: [32]u8
+				ecdh.public_key_bytes(rs, theirs[:])
+				ecdh.private_key_public_bytes(&statics[1 - side], want[:])
+				testing.expectf(t, theirs == want, "%s: the other side's key", v.from)
+				testing.expect_value(t, noise.handshake_split(&hs, &states[side]), noise.Status.Ok)
+			}
+		}
+	}
+}

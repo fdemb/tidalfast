@@ -10,6 +10,7 @@ import "core:strconv"
 import "core:strings"
 
 import "../discovery"
+import "../remote"
 import "../text"
 import "../ui"
 
@@ -45,9 +46,10 @@ device_name :: proc(d: ^Device) -> string {
 }
 
 // same_device goes by the servers' ids, or the addresses while one of them
-// isn't known.
+// isn't known, or neither is paired, when an id is only what somebody
+// announced.
 same_device :: proc(a, b: ^Device) -> bool {
-	if a.id.len > 0 && b.id.len > 0 {
+	if a.id.len > 0 && b.id.len > 0 && (a.id == b.id || device_paired(a) || device_paired(b)) {
 		return a.id == b.id
 	}
 	return a.address == b.address
@@ -118,7 +120,52 @@ devices_remember :: proc(s: ^State, d: Device) {
 	settings_queue(&s.data, settings_to_save(s))
 }
 
-// device_forget takes device i out of the settings. It plays on if it plays.
+// device_replace puts d in the settings in place of old, which has another
+// key or none.
+device_replace :: proc(s: ^State, old: ^Device, d: Device) {
+	st := &s.settings
+	for i := st.device_count - 1; i >= 0; i -= 1 {
+		if same_device(&st.devices[i], old) {
+			device_forget(s, i)
+		}
+	}
+	if s.remote.changed == old.id {
+		s.remote.changed = {}
+	}
+	devices_remember(s, d)
+}
+
+// device_known is d as the settings have it, or nil.
+device_known :: proc(s: ^State, d: ^Device) -> ^Device {
+	for &one in s.settings.devices[:s.settings.device_count] {
+		if same_device(&one, d) {
+			return &one
+		}
+	}
+	return nil
+}
+
+// device_login notes which TIDAL login d has, for the settings page.
+device_login :: proc(s: ^State, d: ^Device, l: remote.Login) {
+	switch l.state {
+	case .None:
+		d.login = .None
+	case .Checking:
+		return // it passes
+	case .In:
+		d.login = .In
+	case .Fake:
+		d.login = .Fake
+	}
+	d.account = l.name
+	if known := device_known(s, d); known != nil && (known.login != d.login || known.account != d.account) {
+		known.login, known.account = d.login, d.account
+		settings_queue(&s.data, settings_to_save(s))
+	}
+}
+
+// device_forget takes device i out of the settings, and its key with it. It
+// plays on if it plays.
 device_forget :: proc(s: ^State, i: int) {
 	st := &s.settings
 	copy(st.devices[i:], st.devices[i + 1:st.device_count])
@@ -176,9 +223,13 @@ devices_update :: proc(s: ^State) {
 		if d.id.len == 0 {
 			continue
 		}
-		for &known in s.settings.devices[:s.settings.device_count] {
-			if known.id == d.id && known != d {
-				devices_remember(s, d)
+		for known in s.settings.devices[:s.settings.device_count] {
+			// Anyone can announce any id. A wrong address only makes the
+			// connection fail, since the key is what counts.
+			if known.id == d.id && (known.name != d.name || known.address != d.address) {
+				moved := known
+				moved.name, moved.address = d.name, d.address
+				devices_remember(s, moved)
 			}
 		}
 	}
@@ -269,7 +320,15 @@ draw_device_menus :: proc(s: ^State) {
 		for &row, i in device_rows(s) {
 			current := remote_on(s) && same_device(&r.device, &row.device)
 			note := "Online" if row.seen else ""
-			if r.sw.client != nil && same_device(&r.sw.device, &row.device) {
+			if !device_paired(&row.device) {
+				note = "Not paired"
+			}
+			if r.changed.len > 0 && row.device.id == r.changed {
+				note = "Identity changed"
+			}
+			if r.pair.step != .None && r.pair.step != .Manage && same_device(&r.pair.device, &row.device) {
+				note = "Pairing"
+			} else if r.sw.client != nil && same_device(&r.sw.device, &row.device) {
 				note = "Connecting"
 			} else if current && !r.online {
 				note = "Reconnecting"
@@ -290,6 +349,7 @@ draw_device_menus :: proc(s: ^State) {
 	if ui.menu(ADD_DEVICE_MENU, DEVICE_MENU_W) {
 		draw_add_device(s)
 	}
+	draw_pair_dialog(s)
 }
 
 @(private = "file")
@@ -329,7 +389,10 @@ draw_add_device :: proc(s: ^State) {
 		ui.data_changed()
 		return
 	}
-	d := Device{name = small(typed), address = address}
+	d := Device {
+		name    = small(typed),
+		address = address,
+	}
 	for row in device_rows(s) {
 		if row.device.address == address {
 			d = row.device

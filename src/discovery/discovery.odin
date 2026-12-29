@@ -20,7 +20,7 @@ import "../playback"
 SERVICE :: "_tidalfast._tcp"
 
 // PROTOCOL is server.PROTOCOL, which src/server checks.
-PROTOCOL :: 1
+PROTOCOL :: 2
 
 Small :: playback.Small
 

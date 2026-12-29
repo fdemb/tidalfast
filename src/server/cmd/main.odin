@@ -5,7 +5,6 @@ package main
 import "core:c/libc"
 import "core:fmt"
 import "core:log"
-import "core:math/rand"
 import "core:net"
 import "core:os"
 import "core:path/filepath"
@@ -14,24 +13,33 @@ import "core:strings"
 import "core:sync"
 
 import server ".."
+import "../../channel"
 import "../../discovery"
+import "../../sys"
 import "../../tidal"
 
-USAGE :: `usage: tidalfast-server login [-state=DIR]
-       tidalfast-server run [-name=NAME] [-listen=ADDR:PORT] [-state=DIR] [-volume=0..1]
+USAGE :: `usage: tidalfast-server run [-name=NAME] [-listen=ADDR:PORT] [-state=DIR] [-volume=0..1]
                            [-no-announce] [-fake] [-null]
+       tidalfast-server pair | clients | forget ID | login | logout  [-state=DIR]
 
-login   logs in to TIDAL in a browser on any device and keeps the login in
-        DIR/session.json, readable only by you
-run     plays what TIDALfast on another device sends it
+run      plays what a paired TIDALfast on another device sends it
+pair     lets one TIDALfast pair with the running server, and shows the code to
+         compare
+clients  lists the paired clients, with their ids
+forget   takes a client off that list and hangs up on it
+login    logs in to TIDAL in a browser on any device and keeps the login in
+         DIR/session.json, readable only by you. A paired TIDALfast can do
+         this too
+logout   deletes that login
 
--listen   where to take connections, 127.0.0.1:7700 by default; 0.0.0.0:7700
-          for the whole network. Anyone who reaches the port can control
-          playback, though no login ever goes over it
+-listen   where to take connections, 0.0.0.0:7700 by default, the whole
+          network. Only paired clients can do anything there.
+          127.0.0.1:7700 takes them from this machine alone
 -name     what TIDALfast shows for this server, the host name by default
 -no-announce  don't make the server known on the network over mDNS. One that
           listens on 127.0.0.1 never does
--state    where the login is kept (default: ` + "$XDG_STATE_HOME/tidalfast-server" + `)
+-state    where the server's key, its clients and its login are kept
+          (default: ` + "$XDG_STATE_HOME/tidalfast-server" + `)
 -fake     play sine tones for any track, without a login
 -null     play to a silent device that keeps real time`
 
@@ -49,6 +57,7 @@ Args :: struct {
 	fake:    bool,
 	null:    bool,
 	quiet:   bool, // -no-announce
+	client:  string, // forget's
 }
 
 main :: proc() {
@@ -63,6 +72,14 @@ main :: proc() {
 		os.exit(login(&args))
 	case "run":
 		os.exit(serve(&args))
+	case "logout":
+		os.exit(logout(&args))
+	case "pair":
+		os.exit(pair(&args))
+	case "clients":
+		os.exit(clients(&args))
+	case "forget":
+		os.exit(forget(&args))
 	}
 	fmt.eprintln(USAGE)
 	os.exit(2)
@@ -74,8 +91,13 @@ parse_args :: proc(list: []string) -> (a: Args, ok: bool) {
 	}
 	a.command = list[0]
 	a.volume = 1
-	a.listen = fmt.tprintf("127.0.0.1:%d", DEFAULT_PORT)
-	for arg in list[1:] {
+	a.listen = fmt.tprintf("0.0.0.0:%d", DEFAULT_PORT)
+	rest := list[1:]
+	if a.command == "forget" && len(rest) > 0 && !strings.has_prefix(rest[0], "-") {
+		a.client = rest[0]
+		rest = rest[1:]
+	}
+	for arg in rest {
 		key, _, value := strings.partition(strings.trim_left(arg, "-"), "=")
 		switch key {
 		case "name":
@@ -111,7 +133,7 @@ parse_args :: proc(list: []string) -> (a: Args, ok: bool) {
 	return a, a.state != ""
 }
 
-// state_dir is where the login is kept when -state doesn't say.
+// state_dir is where the server keeps its files when -state doesn't say.
 state_dir :: proc() -> string {
 	when ODIN_OS == .Windows {
 		base := os.get_env("LOCALAPPDATA", context.temp_allocator)
@@ -143,18 +165,29 @@ host_name :: proc() -> string {
 			return v
 		}
 	}
-	when ODIN_OS == .Linux {
-		if data, err := os.read_entire_file("/etc/hostname", context.temp_allocator); err == nil {
-			if name := strings.trim_space(string(data)); name != "" {
-				return name
-			}
-		}
+	if name := sys.host_name(context.temp_allocator); name != "" {
+		return name
 	}
 	return "TIDALfast server"
 }
 
 session_path :: proc(a: ^Args) -> string {
 	return join({a.state, "session.json"})
+}
+
+// key_path has the server's private key, clients_path the clients it's
+// paired with, and address_path where the running server is reached from
+// this machine.
+key_path :: proc(a: ^Args) -> string {
+	return join({a.state, "identity"})
+}
+
+clients_path :: proc(a: ^Args) -> string {
+	return join({a.state, "clients.json"})
+}
+
+address_path :: proc(a: ^Args) -> string {
+	return join({a.state, "address"})
 }
 
 // open_session makes the session, pointed at -api when a debug build is
@@ -183,30 +216,40 @@ make_state_dir :: proc(a: ^Args) -> os.Error {
 	return nil if err == .Exist else err
 }
 
-ID_LEN :: 16
+// ask_redirect has the user log in at url, and returns the address TIDAL
+// ends on.
+ask_redirect :: proc(url: string) -> string {
+	fmt.println("Open this address in a browser on any device and log in to TIDAL:\n")
+	fmt.println(url)
+	fmt.println("\nTIDAL then shows a page that says \"Oops\". Copy that page's whole address from the")
+	fmt.println("browser's address bar and paste it here.\n")
+	redirect := os.get_env("TIDALFAST_PKCE_REDIRECT", context.temp_allocator) when ODIN_DEBUG else ""
+	if redirect == "" {
+		redirect = tidal.default_read_line("Address: ", context.temp_allocator)
+	}
+	return strings.trim_space(redirect)
+}
 
-// server_id is what TIDALfast knows this server by when its name or address
-// changes. It's made on the first run and kept in DIR/server-id.
-server_id :: proc(a: ^Args) -> string {
-	path := join({a.state, "server-id"})
-	if data, err := os.read_entire_file(path, context.temp_allocator); err == nil {
-		id := strings.trim_space(string(data))
-		if len(id) == ID_LEN && strings.trim_left(id, "0123456789abcdef") == "" {
-			return id
-		}
+LOGGED_OUT :: "Logged out. The login is deleted. TIDAL still lists the device under your account until you remove it there."
+
+logout :: proc(a: ^Args) -> int {
+	if o, running := owner_open(a); running {
+		defer owner_close(&o)
+		return running_logout(&o)
 	}
-	id := fmt.tprintf("%016x", rand.uint64())
-	err := make_state_dir(a)
-	if err == nil {
-		err = os.write_entire_file(path, transmute([]u8)id)
+	if err := os.remove(session_path(a)); err != nil && err != .Not_Exist {
+		fmt.eprintfln("tidalfast-server: couldn't remove %s: %v", session_path(a), err)
+		return 1
 	}
-	if err != nil {
-		log.warnf("server: couldn't write %s (%v), so its id lasts until it stops", path, err)
-	}
-	return id
+	fmt.println(LOGGED_OUT)
+	return 0
 }
 
 login :: proc(a: ^Args) -> int {
+	if o, running := owner_open(a); running {
+		defer owner_close(&o)
+		return running_login(&o)
+	}
 	s, ok := open_session(a)
 	if !ok {
 		return 2
@@ -216,15 +259,8 @@ login :: proc(a: ^Args) -> int {
 		fmt.eprintfln("tidalfast-server: can't make %s: %v", a.state, err)
 		return 1
 	}
-	fmt.println("Open this address in a browser on any device and log in to TIDAL:\n")
-	fmt.println(tidal.pkce_login_url(s, context.temp_allocator))
-	fmt.println("\nTIDAL then shows a page that says \"Oops\". Copy that page's whole address from the")
-	fmt.println("browser's address bar and paste it here.\n")
-	redirect := os.get_env("TIDALFAST_PKCE_REDIRECT", context.temp_allocator) when ODIN_DEBUG else ""
-	if redirect == "" {
-		redirect = tidal.default_read_line("Address: ", context.temp_allocator)
-	}
-	if err := tidal.login_pkce_complete(s, strings.trim_space(redirect)); err != nil {
+	redirect := ask_redirect(tidal.pkce_login_url(s, context.temp_allocator))
+	if err := tidal.login_pkce_complete(s, redirect); err != nil {
 		fmt.eprintln("tidalfast-server: the login failed:", server.login_error_text(err, context.temp_allocator))
 		return 1
 	}
@@ -236,17 +272,12 @@ login :: proc(a: ^Args) -> int {
 	return 0
 }
 
-// What the signal handler stops: the login while it loads, then the server.
-// All atomic.
-loading: ^server.Login
+// What the signal handler stops. Both atomic.
 running: ^server.Server
 stopped: bool
 
 on_signal :: proc "c" (sig: i32) {
 	sync.atomic_store(&stopped, true)
-	if l := sync.atomic_load(&loading); l != nil {
-		server.login_stop(l)
-	}
 	if srv := sync.atomic_load(&running); srv != nil {
 		server.stop(srv)
 	}
@@ -258,9 +289,25 @@ serve :: proc(a: ^Args) -> int {
 		fmt.eprintln("tidalfast-server: -listen wants an address and a port, such as 0.0.0.0:7700")
 		return 2
 	}
+	if err := make_state_dir(a); err != nil {
+		fmt.eprintfln("tidalfast-server: can't make %s: %v", a.state, err)
+		return 1
+	}
+	key, key_ok := server.key_load(key_path(a))
+	if !key_ok {
+		fmt.eprintfln("tidalfast-server: can't read or write the server's key in %s. If the file is broken, delete it. Every client then has to pair again", key_path(a))
+		return 1
+	}
+	defer channel.key_wipe(&key)
+	paired, paired_ok := server.paired_load(clients_path(a))
+	if !paired_ok {
+		fmt.eprintfln("tidalfast-server: can't read the paired clients in %s. If the file is broken, delete it. Every client then has to pair again", clients_path(a))
+		return 1
+	}
 	opts := server.Options {
 		name        = a.name,
-		id          = server_id(a),
+		key         = key,
+		paired      = paired,
 		announce    = !a.quiet,
 		mdns        = discovery.options_from_env(),
 		listen      = ep,
@@ -282,28 +329,10 @@ serve :: proc(a: ^Args) -> int {
 			return 2
 		}
 		saved.session = s
-		sync.atomic_store(&loading, &saved)
-		if sync.atomic_load(&stopped) {
-			server.login_stop(&saved)
-		}
-		result, err := server.login_load(&saved)
-		sync.atomic_store(&loading, nil)
-		if result != .Ok {
-			#partial switch result {
-			case .Stopped:
-				log.info("server: stopped")
-			case .Not_Logged_In:
-				fmt.eprintfln("tidalfast-server: not logged in (%s). Run: tidalfast-server login", tidal.error_summary(err, context.temp_allocator))
-			case .Failed:
-				fmt.eprintfln("tidalfast-server: couldn't log in to TIDAL (%s)", tidal.error_summary(err, context.temp_allocator))
-			}
-			tidal.session_destroy(s)
-			return 0 if result == .Stopped else 1
-		}
-		opts.session = s
+		opts.login = &saved
 	}
-	defer if opts.session != nil {
-		tidal.session_destroy(opts.session)
+	defer if saved.session != nil {
+		tidal.session_destroy(saved.session)
 	}
 	srv, err := server.create(opts)
 	if err != nil {
@@ -313,6 +342,17 @@ serve :: proc(a: ^Args) -> int {
 	sync.atomic_store(&running, srv)
 	if sync.atomic_load(&stopped) {
 		server.stop(srv)
+	}
+	if where_, err := net.bound_endpoint(srv.listener); err == nil {
+		// For the other commands, which run on this machine.
+		text := net.endpoint_to_string(server.reach(where_), context.temp_allocator)
+		if werr := tidal.write_private_file(address_path(a), transmute([]u8)text); werr != nil {
+			log.warnf("server: couldn't write %s, so pair and the other commands won't find the server", address_path(a))
+		}
+	}
+	defer _ = os.remove(address_path(a))
+	if paired.count == 0 {
+		log.info("server: no client is paired yet. Pair one with: tidalfast-server pair")
 	}
 	server.run(srv)
 	sync.atomic_store(&running, nil)

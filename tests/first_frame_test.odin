@@ -32,7 +32,7 @@ first_frames_match_the_next :: proc(t: ^testing.T) {
 		s := library_state(true)
 		defer library_state_free(s)
 		// The settings page has a card for these.
-		s.settings.devices[0] = {app.small("Kitchen"), app.small("192.168.1.20:7700"), {}}
+		s.settings.devices[0] = {name = app.small("Kitchen"), address = app.small("192.168.1.20:7700")}
 		s.settings.device_count = 1
 		load_fallbacks(&fonts, s.rows)
 		// Past the first second, which a new view's floating scrollbar
@@ -71,6 +71,21 @@ first_frames_match_the_next :: proc(t: ^testing.T) {
 		library_frame(t, s, &f)
 		expect_next_frame_same(t, s, &f, at, "the settings page")
 		settle_frames(t, s, &f)
+
+		for step in app.Pair_Step {
+			if step == .None {
+				continue
+			}
+			app.pair_open(s, s.settings.devices[0], false)
+			p := &s.remote.pair
+			p.step, p.code, p.knows_login = step, "123456", true
+			p.note = app.small("The connection was lost.")
+			library_frame(t, s, &f)
+			expect_next_frame_same(t, s, &f, at, fmt.tprintf("the pairing dialog, %v", step))
+			app.pair_end(s)
+			ui.close_menu(at_once = true)
+			settle_frames(t, s, &f)
+		}
 
 		library_frame(t, s, &f, key(.F, {ui.PRIMARY}))
 		library_frame(t, s, &f)

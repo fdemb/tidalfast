@@ -324,8 +324,8 @@ os_announce :: proc(sv: Service, opts: Options) -> ^Announcer {
 		return nil
 	}
 	keys := [2]win.LPCWSTR{wide("protocol"), wide("id")}
-	#assert(PROTOCOL == 1)
-	values := [2]win.LPCWSTR{wide("1"), wide(label_cut(sv.id, 100))}
+	#assert(PROTOCOL == 2)
+	values := [2]win.LPCWSTR{wide("2"), wide(label_cut(sv.id, 100))}
 	name := strings.concatenate({label_cut(sv.name, MAX_LABEL), ".", SERVICE_NAME}, context.temp_allocator)
 	ip4: rawptr
 	one, only := sv.address.?

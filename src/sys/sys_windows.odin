@@ -3,6 +3,7 @@ package sys
 
 import "base:runtime"
 import "core:c/libc"
+import "core:os"
 import "core:sys/windows"
 
 Thread :: windows.HANDLE
@@ -165,4 +166,9 @@ write_stderr :: proc "contextless" (b: []byte) {
 // handler only wakes the shell's loop.
 quit :: proc "contextless" () {
 	libc.raise(libc.SIGTERM)
+}
+
+// host_name is this machine's name, or "".
+host_name :: proc(allocator := context.allocator) -> string {
+	return os.get_env("COMPUTERNAME", allocator)
 }

@@ -4,6 +4,7 @@ package app
 // saving the tokens whenever the session gets new ones.
 
 import "base:runtime"
+import "core:crypto"
 import "core:encoding/json"
 import "core:fmt"
 import "core:log"
@@ -11,12 +12,14 @@ import "core:slice"
 import "core:sync"
 import "core:time"
 
+import "../channel"
 import "../os_services"
 import "../tidal"
 
 KEYCHAIN_SERVICE :: "tidalfast"
 KEYCHAIN_MOCK_SERVICE :: "tidalfast-mock" // with TIDALFAST_API
 KEYCHAIN_ACCOUNT :: "auth"
+KEYCHAIN_DEVICE_ACCOUNT :: "device-key" // see device_key_load
 
 // Keychain is where the login is kept between runs: the OS Keychain item
 // for a service, or, in tests, an item in memory.
@@ -25,7 +28,8 @@ Keychain :: union {
 	^Memory_Keychain,
 }
 
-// Os_Keychain is the item (service, KEYCHAIN_ACCOUNT). Against a mock
+// Os_Keychain is the items of a service: the login under KEYCHAIN_ACCOUNT and
+// the key servers know us by under KEYCHAIN_DEVICE_ACCOUNT. Against a mock
 // server, TIDALFAST_KEYCHAIN can name another service, so test runs of
 // differently signed builds don't share one and the Keychain doesn't ask
 // for access.
@@ -38,44 +42,112 @@ Os_Keychain :: struct {
 Memory_Keychain :: struct {
 	mutex: sync.Mutex,
 	item:  []u8,
+	key:   []u8, // KEYCHAIN_DEVICE_ACCOUNT's
 }
 
-keychain_get :: proc(k: ^Keychain, allocator := context.allocator) -> ([]u8, os_services.Status) {
+@(private = "file")
+memory_item :: proc(k: ^Memory_Keychain, account: string) -> ^[]u8 {
+	return &k.key if account == KEYCHAIN_DEVICE_ACCOUNT else &k.item
+}
+
+keychain_get :: proc(k: ^Keychain, allocator := context.allocator, account := KEYCHAIN_ACCOUNT) -> ([]u8, os_services.Status) {
 	switch &k in k {
 	case Os_Keychain:
-		return os_services.secret_get(small_str(&k.service), KEYCHAIN_ACCOUNT, allocator)
+		return os_services.secret_get(small_str(&k.service), account, allocator)
 	case ^Memory_Keychain:
 		sync.guard(&k.mutex)
-		if k.item == nil {
+		item := memory_item(k, account)
+		if item^ == nil {
 			return nil, os_services.SECRET_NOT_FOUND
 		}
-		return slice.clone(k.item, allocator), os_services.SECRET_OK
+		return slice.clone(item^, allocator), os_services.SECRET_OK
 	}
 	return nil, os_services.SECRET_NOT_FOUND
 }
 
-keychain_set :: proc(k: ^Keychain, data: []u8) -> os_services.Status {
+keychain_set :: proc(k: ^Keychain, data: []u8, account := KEYCHAIN_ACCOUNT) -> os_services.Status {
 	switch &k in k {
 	case Os_Keychain:
-		return os_services.secret_set(small_str(&k.service), KEYCHAIN_ACCOUNT, data)
+		return os_services.secret_set(small_str(&k.service), account, data)
 	case ^Memory_Keychain:
 		sync.guard(&k.mutex)
-		delete(k.item, runtime.heap_allocator())
-		k.item = slice.clone(data, runtime.heap_allocator())
+		item := memory_item(k, account)
+		delete(item^, runtime.heap_allocator())
+		item^ = slice.clone(data, runtime.heap_allocator())
 	}
 	return os_services.SECRET_OK
 }
 
-keychain_delete :: proc(k: ^Keychain) -> os_services.Status {
+keychain_delete :: proc(k: ^Keychain, account := KEYCHAIN_ACCOUNT) -> os_services.Status {
 	switch &k in k {
 	case Os_Keychain:
-		return os_services.secret_delete(small_str(&k.service), KEYCHAIN_ACCOUNT)
+		return os_services.secret_delete(small_str(&k.service), account)
 	case ^Memory_Keychain:
 		sync.guard(&k.mutex)
-		delete(k.item, runtime.heap_allocator())
-		k.item = nil
+		item := memory_item(k, account)
+		delete(item^, runtime.heap_allocator())
+		item^ = nil
 	}
 	return os_services.SECRET_OK
+}
+
+// Device_Key is the key that servers we paired with know this app by. It's
+// loaded when a server is first needed, not at every start.
+Device_Key :: struct {
+	state: enum u8 {
+		None,
+		Asked, // a Device_Key_Job is out
+		Ready,
+	},
+	key:   channel.Key, // private
+	kept:  bool, // in the Keychain, so it's the same next time
+}
+
+// device_key_ready says whether the key is there, and asks for it if not.
+device_key_ready :: proc(d: ^Data) -> bool {
+	k := &d.device_key
+	switch k.state {
+	case .Ready:
+		return true
+	case .Asked:
+	case .None:
+		if d.fake {
+			// Fake data keeps nothing, and has no Keychain.
+			k^ = {.Ready, channel.key_generate(), true}
+			return true
+		}
+		k.state = .Asked
+		push_job(d, {payload = Device_Key_Job{}})
+	}
+	return false
+}
+
+// device_key_load reads the key from the Keychain, or makes one if there's
+// none. When the Keychain can't be read or written the key lasts until the
+// app quits: writing over an item that's there but locked would end every
+// pairing. It runs on a worker, as auth_load does.
+device_key_load :: proc(k: ^Keychain) -> (key: channel.Key, kept: bool) {
+	data, status := keychain_get(k, context.temp_allocator, KEYCHAIN_DEVICE_ACCOUNT)
+	defer crypto.zero_explicit(raw_data(data), len(data))
+	if status == os_services.SECRET_OK {
+		if stored, ok := channel.key_from_hex(string(data)); ok {
+			return stored, true
+		}
+		log.warn("app: the device key in the Keychain is damaged, so this run has one of its own")
+		return channel.key_generate(), false
+	}
+	key = channel.key_generate()
+	if status != os_services.SECRET_NOT_FOUND {
+		log.errorf("app: couldn't read the device key from the Keychain (error %d)", status)
+		return key, false
+	}
+	text := channel.key_hex(key, context.temp_allocator)
+	defer crypto.zero_explicit(raw_data(text), len(text))
+	if set := keychain_set(k, transmute([]u8)text, KEYCHAIN_DEVICE_ACCOUNT); set != os_services.SECRET_OK {
+		log.errorf("app: couldn't save the device key in the Keychain (error %d)", set)
+		return key, false
+	}
+	return key, true
 }
 
 // Stored_Auth is what goes in the Keychain item, as JSON.

@@ -16,6 +16,7 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 
+import "../channel"
 import "../cover"
 import "../jobs"
 import "../os_services"
@@ -61,6 +62,7 @@ Data :: struct {
 	held_count:     int,
 	refresh_errors: int, // token refreshes in a row that failed without ending the login (atomic)
 	refresh_gate:   i64, // time.Tick until which jobs that talk to TIDAL wait after a failed refresh (atomic)
+	device_key:     Device_Key,
 	keychain_mutex: sync.Mutex, // orders a sign-out's delete against the workers' saves
 	keychain_saved: u64, // the auth epoch of the login last saved, under keychain_mutex
 	session:        ^tidal.Session,
@@ -183,6 +185,7 @@ data_shutdown :: proc(s: ^State) {
 		tidal.session_destroy(d.session)
 		d.session = nil
 	}
+	channel.key_wipe(&d.device_key.key)
 	delete(d.settings_store.path, runtime.heap_allocator())
 	d.settings_store.path = ""
 	delete(d.launch_log_path, runtime.heap_allocator())
@@ -516,6 +519,9 @@ handle_result :: proc(s: ^State, res: ^Result, now: f64) {
 		login_wait_result(d, res, p)
 	case Login_Pkce_Job:
 		pkce_result(d, res, p)
+	case Device_Key_Job:
+		loaded, _ := res.payload.(Device_Key_Result)
+		d.device_key = {.Ready, loaded.key, loaded.kept}
 	case Save_Settings_Job:
 		save_settings_result(d, res)
 	case Launch_Log_Job:

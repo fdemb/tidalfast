@@ -312,7 +312,7 @@ place_window_button :: proc(s: ^State, shell: ^platform.Shell, button: Window_Bu
 		.Maximize = "Restore" if wb.maximized else "Maximize",
 		.Close    = "Close",
 	}
-	b := ui.box_make(ids[button], {.Floating_X, .Floating_Y, .Clickable, .Click_On_Release}, ui.px(rect[2]), ui.px(rect[3]))
+	b := ui.box_make(ids[button], {.Floating_X, .Floating_Y, .Clickable, .Click_On_Release, .Over_Dialogs}, ui.px(rect[2]), ui.px(rect[3]))
 	b.fixed_pos = {rect[0], rect[1]}
 	ui.accessible(b, .Button, names[button])
 	if ui.signal(b).clicked && shell.window_command != nil {

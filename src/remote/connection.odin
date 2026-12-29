@@ -9,6 +9,7 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 
+import "../channel"
 import "../playback"
 import "../server"
 
@@ -18,26 +19,34 @@ import "../server"
 MAX_LINE :: 4 << 20
 
 @(private)
-HELLO :: `{"cmd":"hello","protocol":1}` + "\n"
-#assert(server.PROTOCOL == 1)
+HELLO :: `{"cmd":"hello","protocol":2}`
+#assert(server.PROTOCOL == 2)
+
+// HANDSHAKE_WAIT is how long the server may take for each step until it has
+// said hello.
+@(private)
+HANDSHAKE_WAIT :: 10 * time.Second
 
 NOT_A_SERVER :: "It isn't a TIDALfast server."
 OTHER_PROTOCOL :: "It runs another version of TIDALfast."
 UNREACHABLE :: "It can't be reached."
 LOST :: "The connection was lost."
 
-// link_read and link_write are all that touches a connection's bytes, for
-// an encrypted channel to go in later. link_read returns 0 at its end.
-@(private)
-link_read :: proc(socket: net.TCP_Socket, buf: []u8) -> int {
-	n, err := net.recv_tcp(socket, buf)
-	return n if err == nil else 0
-}
+IDENTITY_CHANGED :: "This device's identity changed."
+NOT_PAIRED :: "It isn't paired with this device."
+PAIR_BROKEN :: "Someone may be in between. Pairing was stopped."
 
 @(private)
-link_write :: proc(socket: net.TCP_Socket, data: []u8) -> bool {
-	_, err := net.send_tcp(socket, data)
-	return err == nil
+reasons := [Why]string {
+	.None             = "",
+	.Unreachable      = UNREACHABLE,
+	.Lost             = LOST,
+	.Not_A_Server     = NOT_A_SERVER,
+	.Other_Version    = OTHER_PROTOCOL,
+	.Too_Many         = server.TOO_MANY_CLIENTS,
+	.Identity_Changed = IDENTITY_CHANGED,
+	.Not_Paired       = NOT_PAIRED,
+	.Pair_Failed      = PAIR_BROKEN,
 }
 
 @(private)
@@ -90,6 +99,18 @@ enqueue :: proc(c: ^Client, parts: []string, q: ^Queue = nil) -> i64 {
 	return c.last_id
 }
 
+// enqueue_line queues a line that gets no answer, with the mutex held.
+@(private)
+enqueue_line :: proc(c: ^Client, parts: ..string) {
+	b := strings.builder_make(runtime.heap_allocator())
+	for p in parts {
+		strings.write_string(&b, p)
+	}
+	strings.write_byte(&b, '\n')
+	append(&c.out, Message{strings.to_string(b), nil})
+	sync.cond_signal(&c.work)
+}
+
 // ask_page asks for the queue from a place in the play order on, with the
 // mutex held.
 @(private)
@@ -136,10 +157,9 @@ write_main :: proc(c: ^Client) {
 	defer strings.builder_destroy(&b)
 	for {
 		messages: []Message
-		socket: net.TCP_Socket
 		{
 			sync.guard(&c.mutex)
-			for !c.greeted || len(c.out) == 0 {
+			for !c.writable || len(c.out) == 0 {
 				if c.closing {
 					if c.connected {
 						net.shutdown(c.socket, .Send)
@@ -153,14 +173,13 @@ write_main :: proc(c: ^Client) {
 						continue
 					}
 					net.shutdown(c.socket, .Both)
-					c.greeted = false
+					c.greeted, c.writable = false, false
 				}
 				sync.cond_wait(&c.work, &c.mutex)
 			}
 			messages = make([]Message, len(c.out), runtime.heap_allocator())
 			copy(messages, c.out[:])
 			clear(&c.out)
-			socket = c.socket
 			c.sending = true
 		}
 		strings.builder_reset(&b)
@@ -169,7 +188,7 @@ write_main :: proc(c: ^Client) {
 			message_free(m)
 		}
 		delete(messages, runtime.heap_allocator())
-		ok := link_write(socket, b.buf[:])
+		ok := channel.write(&c.link, b.buf[:])
 		sync.guard(&c.mutex)
 		c.sending = false
 		sync.cond_signal(&c.sent)
@@ -192,17 +211,23 @@ read_main :: proc(c: ^Client) {
 	defer release(c)
 	wait := c.opts.retry_first
 	for {
-		reason, worked := connection(c)
+		reason, why, worked := connection(c)
 		if worked {
 			wait = c.opts.retry_first
 		}
-		free_all(context.temp_allocator)
 		sync.guard(&c.mutex)
 		if c.closing {
 			return
 		}
-		append(&c.events, Offline{playback.small(reason)})
+		// Pairing again takes the user, and so does a server that isn't the
+		// one we know, or doesn't know us.
+		final := c.opts.pair || why == .Identity_Changed || why == .Not_Paired
+		append(&c.events, Offline{playback.small(reason if reason != "" else reasons[why]), why, final})
+		free_all(context.temp_allocator)
 		c.opts.wake()
+		for final && !c.closing && !c.hurry {
+			sync.cond_wait(&c.retry, &c.mutex)
+		}
 		deadline := time.tick_add(time.tick_now(), wait)
 		for !c.closing && !c.hurry {
 			left := time.tick_diff(time.tick_now(), deadline)
@@ -223,14 +248,18 @@ read_main :: proc(c: ^Client) {
 }
 
 // connection makes one connection and reads it to its end. It returns why
-// it ended, and whether the server ever sent a status.
+// it ended, in words if not reasons', and whether the server ever sent a
+// status.
 @(private)
-connection :: proc(c: ^Client) -> (reason: string, worked: bool) {
+connection :: proc(c: ^Client) -> (reason: string, why: Why, worked: bool) {
+	if c.opts.pin == nil && !c.opts.pair {
+		return "", .Not_Paired, false
+	}
 	socket, ok := dial(c.address)
 	if !ok {
-		return UNREACHABLE, false
+		return "", .Unreachable, false
 	}
-	net.set_option(socket, .Receive_Timeout, c.opts.silence)
+	net.set_option(socket, .Receive_Timeout, HANDSHAKE_WAIT)
 	net.set_option(socket, .Send_Timeout, c.opts.answer_wait)
 	{
 		sync.guard(&c.mutex)
@@ -248,7 +277,9 @@ connection :: proc(c: ^Client) -> (reason: string, worked: bool) {
 			sync.cond_wait(&c.sent, &c.mutex)
 		}
 		net.close(socket)
-		c.connected, c.greeted = false, false
+		channel.destroy(&c.link)
+		c.connected, c.greeted, c.writable = false, false, false
+		c.pair_step = .None
 		c.unanswered, c.fetch_id = 0, 0
 		drop_messages(c)
 		status_free(c.fresh)
@@ -258,8 +289,24 @@ connection :: proc(c: ^Client) -> (reason: string, worked: bool) {
 		c.fetched = nil
 		sync.cond_signal(&c.work)
 	}
-	if !link_write(socket, transmute([]u8)string(HELLO)) {
-		return LOST, false
+	pin := c.opts.pin if !c.opts.pair else nil
+	ch: channel.Channel
+	err, said := channel.connect(&ch, socket, &c.opts.key, pin)
+	switch err {
+	case .None:
+	case .Plain:
+		return "", plain_answer(said), false
+	case .Other_Version:
+		return "", .Other_Version, false
+	case .Wrong_Key:
+		return "", .Identity_Changed, false
+	case .Closed, .Failed:
+		return "", .Not_A_Server, false
+	}
+	{
+		sync.guard(&c.mutex)
+		c.link = ch
+		c.writable = true
 	}
 
 	buf := make([dynamic]u8, runtime.heap_allocator())
@@ -268,9 +315,9 @@ connection :: proc(c: ^Client) -> (reason: string, worked: bool) {
 	scanned := 0
 	greeted := false
 	for {
-		n := link_read(socket, chunk[:])
+		n := channel.read(&c.link, chunk[:])
 		if n == 0 {
-			return LOST if greeted else NOT_A_SERVER, worked
+			return "", .Lost if greeted else .Not_A_Server, worked
 		}
 		append(&buf, ..chunk[:n])
 		start := 0
@@ -282,69 +329,174 @@ connection :: proc(c: ^Client) -> (reason: string, worked: bool) {
 			line := string(buf[start:scanned + nl])
 			scanned += nl + 1
 			start = scanned
-			v, err := json.parse(line, .JSON, parse_integers = false, allocator = context.temp_allocator)
+			v, jerr := json.parse(line, .JSON, parse_integers = false, allocator = context.temp_allocator)
 			obj, is_obj := v.(json.Object)
-			if err != nil || !is_obj {
-				return NOT_A_SERVER, worked
+			if jerr != nil || !is_obj {
+				return "", .Not_A_Server, worked
 			}
 			if !greeted {
-				if reason = greet(c, obj); reason != "" {
-					return reason, false
+				if why = greet(c, obj); why != .None {
+					return "", why, false
 				}
+				net.set_option(socket, .Receive_Timeout, c.opts.silence)
 				greeted = true
-			} else if handle(c, obj) {
-				worked = true
+			} else {
+				status: bool
+				if status, reason, why = handle(c, obj); why != .None {
+					return reason, why, worked
+				}
+				worked ||= status
 			}
 			free_all(context.temp_allocator)
 		}
 		remove_range(&buf, 0, start)
 		scanned = len(buf)
 		if len(buf) > MAX_LINE {
-			return NOT_A_SERVER, worked
+			return "", .Not_A_Server, worked
 		}
 	}
 }
 
-// greet reads the server's first line, its hello, or an error from a server
-// with no room.
+// plain_answer is what it means that a server answered the handshake with
+// the line said. One that speaks protocol 1 alone says hello.
 @(private)
-greet :: proc(c: ^Client, obj: json.Object) -> (reason: string) {
+plain_answer :: proc(said: string) -> Why {
+	v, _ := json.parse(said, .JSON, parse_integers = false, allocator = context.temp_allocator)
+	obj, _ := v.(json.Object)
 	switch text(obj, "type") {
 	case "hello":
+		return .Other_Version
 	case "error":
 		if text(obj, "message") == server.TOO_MANY_CLIENTS {
-			return server.TOO_MANY_CLIENTS
+			return .Too_Many
 		}
-		return NOT_A_SERVER
-	case:
-		return NOT_A_SERVER
+	}
+	return .Not_A_Server
+}
+
+// greet reads the server's hello, and goes on to pair if that's what we came
+// for.
+@(private)
+greet :: proc(c: ^Client, obj: json.Object) -> Why {
+	if text(obj, "type") != "hello" {
+		return .Not_A_Server
 	}
 	if number(obj, "protocol", 0, server.MAX_ID) != server.PROTOCOL {
-		return OTHER_PROTOCOL
+		return .Other_Version
 	}
 	sync.guard(&c.mutex)
 	if c.closing {
-		return LOST
+		return .Lost
 	}
-	c.greeted = true
-	append(&c.events, Online{playback.small(text(obj, "name")), playback.small(text(obj, "id"))})
-	c.opts.wake()
-	sync.cond_signal(&c.work)
-	return ""
+	c.server_name = playback.small(text(obj, "name"))
+	if c.opts.pair {
+		b := strings.builder_make(context.temp_allocator)
+		server.write_json_string(&b, c.opts.name)
+		c.pair_step = .Asked
+		enqueue_line(c, `{"cmd":"pair","name":`, strings.to_string(b), "}")
+		return .None
+	}
+	if !flag(obj, "paired") {
+		return .Not_Paired
+	}
+	enter(c)
+	return .None
 }
 
-// handle takes one line after the hello. It says whether it was a status.
+// enter says hello to a server that lets us in, with the mutex held.
 @(private)
-handle :: proc(c: ^Client, obj: json.Object) -> (status: bool) {
+enter :: proc(c: ^Client) {
+	enqueue_line(c, HELLO)
+	c.greeted = true
+	append(&c.events, Online{c.server_name, playback.small(channel.key_id(c.link.peer, context.temp_allocator))})
+	c.opts.wake()
+}
+
+// pair_line takes one of the server's lines while we pair, with the mutex
+// held.
+@(private)
+pair_line :: proc(c: ^Client, obj: json.Object) -> (reason: string, why: Why) {
+	switch text(obj, "type") {
+	case "error":
+		return text(obj, "message"), .Pair_Failed
+	case "pair":
+		switch text(obj, "step") {
+		case "wait":
+			append(&c.events, Pair_Waiting{})
+			c.opts.wake()
+			return "", .None
+		case "commitment":
+			ok: bool
+			if c.commitment, ok = channel.nonce_from_hex(text(obj, "value")); !ok || c.pair_step != .Asked {
+				return "", .Pair_Failed
+			}
+			c.pair_step = .Committed
+			c.nonce = channel.nonce_new()
+			enqueue_line(c, `{"cmd":"pair_nonce","value":"`, channel.nonce_hex(&c.nonce, context.temp_allocator), `"}`)
+			return "", .None
+		case "nonce":
+			theirs, ok := channel.nonce_from_hex(text(obj, "value"))
+			if !ok || c.pair_step != .Committed || !channel.committed(&c.link.hash, &theirs, &c.commitment) {
+				return "", .Pair_Failed
+			}
+			c.pair_step = .Compare
+			append(&c.events, Pair_Code{channel.code(&c.link.hash, &c.nonce, &theirs)})
+			c.opts.wake()
+			return "", .None
+		}
+	case "paired":
+		// Only the user's word makes it so, whatever the server says.
+		if c.pair_step != .Confirmed {
+			return "", .Pair_Failed
+		}
+		c.pair_step = .None
+		c.opts.pair = false
+		c.opts.pin = c.link.peer
+		append(&c.events, Paired{c.link.peer})
+		enter(c)
+	}
+	return "", .None
+}
+
+// handle takes one line after the hello. It says whether it was a status,
+// and why to hang up, if the line is a reason to.
+@(private)
+handle :: proc(c: ^Client, obj: json.Object) -> (status: bool, reason: string, why: Why) {
 	sync.guard(&c.mutex)
 	if c.closing {
 		return
 	}
 	id := i64(number(obj, "id", 0, server.MAX_ID))
-	switch text(obj, "type") {
+	kind := text(obj, "type")
+	if c.pair_step != .None && kind != "ping" {
+		reason, why = pair_line(c, obj)
+		return
+	}
+	switch kind {
 	case "ping":
-		append(&c.out, Message{strings.clone(`{"cmd":"pong"}` + "\n", runtime.heap_allocator()), nil})
-		sync.cond_signal(&c.work)
+		enqueue_line(c, `{"cmd":"pong"}`)
+	case "login":
+		l := Login {
+			name    = playback.small(text(obj, "name")),
+			message = playback.small(text(obj, "message")),
+		}
+		switch text(obj, "state") {
+		case "checking":
+			l.state = .Checking
+		case "in":
+			l.state = .In
+		case "fake":
+			l.state = .Fake
+		}
+		append(&c.events, l)
+		c.opts.wake()
+	case "login_url":
+		if id == 0 {
+			return
+		}
+		answered(c)
+		append(&c.events, Login_Url{id, strings.clone(text(obj, "url"), runtime.heap_allocator())})
+		c.opts.wake()
 	case "status":
 		st := status_read(obj)
 		if c.unanswered > 0 {
@@ -355,7 +507,7 @@ handle :: proc(c: ^Client, obj: json.Object) -> (status: bool) {
 			c.fresh = st
 			c.opts.wake()
 		}
-		return true
+		return true, "", .None
 	case "ok":
 		if id == 0 {
 			return
@@ -368,6 +520,9 @@ handle :: proc(c: ^Client, obj: json.Object) -> (status: bool) {
 		c.opts.wake()
 	case "error":
 		if id == 0 {
+			if text(obj, "message") == server.NOT_PAIRED {
+				why = .Not_Paired
+			}
 			return
 		}
 		if id == c.fetch_id {

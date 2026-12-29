@@ -12,8 +12,9 @@ package server
 // resolves streams. The main loop sleeps until one of them or the player
 // wakes it through wake_gen, so an idle server uses no CPU.
 //
-// The protocol is in protocol.odin. Nothing on it carries a token: the
-// login stays in the server's session file.
+// The protocol is in protocol.odin, who may connect in pairing.odin and
+// identity.odin, and the TIDAL login in login.odin. No token ever leaves the
+// server.
 
 import "base:runtime"
 import "core:bytes"
@@ -28,6 +29,7 @@ import "core:thread"
 import "core:time"
 
 import "../audio"
+import "../channel"
 import "../discovery"
 import "../jobs"
 import "../playback"
@@ -35,18 +37,22 @@ import "../tidal"
 
 Options :: struct {
 	name:        string, // what clients show for this server
-	id:          string, // stays the same across restarts and names, "" for none
+	key:         channel.Key, // its private key, which key_load reads; zero for a new one
+	paired:      Paired_Clients, // from paired_load; without a path they're only in memory
 	listen:      net.Endpoint,
-	session:     ^tidal.Session, // logged in; nil with fake
+	// The login to load and to let clients change, which has the session.
+	login:       ^Login,
+	session:     ^tidal.Session, // logged in, without login; nil with fake
 	fake:        bool, // sine tones in place of TIDAL's streams
 	null_output: bool, // play to the silent null device
 	volume:      f32,
 	capture:     string, // TIDALFAST_AUDIO_CAPTURE: record what reaches the device
 	announce:    bool, // over mDNS, if listen can be reached from the network
 	mdns:        discovery.Options,
-	// For tests; 0 is PING_EVERY and HELLO_WAIT.
+	// For tests; 0 is PING_EVERY, HELLO_WAIT and PAIR_SPAN.
 	ping_every:  time.Duration,
 	hello_wait:  time.Duration,
+	pair_span:   time.Duration,
 }
 
 // PING_EVERY is how often every client gets a ping, which wakes the main
@@ -78,6 +84,7 @@ Artist :: struct {
 
 Command_Kind :: enum u8 {
 	Joined, // from the accept thread: a connection on socket
+	Met, // from client's reader: the handshake is done
 	Gone, // from client's reader, which is about to return: its writer has
 	Hello, // a client's first line
 	Play,
@@ -97,6 +104,34 @@ Command_Kind :: enum u8 {
 	Queue,
 	Ping,
 	Pong,
+	Pair,
+	Pair_Nonce,
+	Pair_Confirm,
+	Login_Begin,
+	Login_Finish,
+	Logout,
+	// The owner's.
+	Pair_Open,
+	Pair_Answer,
+	Clients,
+	Forget,
+}
+
+// Access is what a client may do.
+Access :: enum u8 {
+	None, // still in the handshake
+	Local, // unencrypted, from this machine: playback
+	Unpaired, // pairing
+	Paired, // playback and the login
+	Owner, // it has the server's own key: anything
+}
+
+// Wire is how a client's lines travel.
+Wire :: enum u8 {
+	Unknown, // it hasn't sent anything yet
+	Handshake,
+	Plain,
+	Noise,
 }
 
 Command :: struct {
@@ -111,7 +146,9 @@ Command :: struct {
 	index:    int, // Play and Play_Index: the item to start at
 	position: f64, // Play and Seek: seconds
 	paused:   bool, // Play
-	on:       bool, // Shuffle
+	on:       bool, // Shuffle and Pair_Answer
+	text:     string, // Pair: a name; Forget: an id; Login_Finish: the address. In arena
+	nonce:    channel.Nonce, // Pair_Nonce
 	volume:   f32, // Volume
 	repeat:   audio.Repeat, // Repeat
 	// Play_Index, Insert and Remove: the generation the client saw.
@@ -137,6 +174,13 @@ Client :: struct {
 	owed:      bool, // it gets a status this step whether or not one changed; the main loop's
 	joined:    time.Tick,
 	heard:     i64, // when it last sent something, a tick's _nsec; atomic
+	access:    Access, // atomic
+	wire:      Wire, // the reader sets it; atomic
+	channel:   channel.Channel, // the reader's until wire is Noise
+	// Pairing, the main loop's: its place in the queue, 0 if it isn't in it.
+	pair_turn: u64,
+	pair_since: time.Tick,
+	pair_name: playback.Small,
 
 	mutex:     sync.Mutex, // guards the rest
 	unsent:    sync.Cond, // there's something to write, or finishing
@@ -171,6 +215,12 @@ Server :: struct {
 	opts:      Options,
 	logger:    runtime.Logger, // create's, for the other threads
 	engine:    playback.Engine,
+	public:    channel.Key, // opts.key's
+	id:        string, // public's key_id
+	paired:    Paired_Clients, // the main loop's
+	pairing:   Pairing, // the main loop's
+	login_thread: ^thread.Thread, // nil without opts.login
+	logins_sent: u64, // the logins the clients were told about
 	port:      int, // the port it listens on, which listen may have left to the system
 
 	// The queue: items beside the engine's entries and order, all in arena.
@@ -199,6 +249,7 @@ Server :: struct {
 	wanted:    [2]u64,
 	rewanted:  sync.Cond, // wanted changed, or destroy
 	held:      Held, // guarded by mutex
+	logins:    u64, // goes up when the login changes, guarded by mutex
 	resolves:  jobs.Queue(Resolve_Job, 8),
 	results:   jobs.Queue(Resolve_Result, 8),
 	stopping:  bool, // atomic
@@ -227,7 +278,13 @@ create :: proc(opts: Options) -> (srv: ^Server, err: net.Network_Error) {
 	srv = new(Server)
 	srv.opts = opts
 	srv.opts.name = strings.clone(opts.name)
-	srv.opts.id = strings.clone(opts.id)
+	if srv.opts.key == {} {
+		srv.opts.key = channel.key_generate()
+	}
+	srv.public = channel.key_public(&srv.opts.key)
+	srv.id = channel.key_id(srv.public)
+	srv.paired = opts.paired
+	srv.paired.path = strings.clone(opts.paired.path)
 	srv.logger = context.logger
 	srv.listener = listener
 	if ep, e := net.bound_endpoint(listener); e == nil {
@@ -240,6 +297,9 @@ create :: proc(opts: Options) -> (srv: ^Server, err: net.Network_Error) {
 	if srv.opts.hello_wait <= 0 {
 		srv.opts.hello_wait = HELLO_WAIT
 	}
+	if srv.opts.pair_span <= 0 {
+		srv.opts.pair_span = PAIR_SPAN
+	}
 	// A client may come back to a restarted server with the generation of a
 	// queue the last one had.
 	srv.generation = u64(rand.int63_max(1 << 40))
@@ -250,12 +310,17 @@ create :: proc(opts: Options) -> (srv: ^Server, err: net.Network_Error) {
 	e.fake = opts.fake
 	e.hooks = {user = srv, want = want, title = title}
 	e.player = audio.create(wake, srv.volume, opts.capture, null_output = opts.null_output)
+	if l := opts.login; l != nil {
+		srv.opts.session = l.session
+		l.state, l.job = .Checking, .Load
+		srv.login_thread = thread.create_and_start_with_poly_data(srv, login_main)
+	}
 	srv.worker = thread.create_and_start_with_poly_data(srv, resolve_main)
 	srv.acceptor = thread.create_and_start_with_poly_data(srv, accept_main)
 	one, reachable := discovery.announced_at(opts.listen.address)
 	// The loopback option is a test's, which listens on 127.0.0.1.
 	if opts.announce && (reachable || opts.mdns.loopback != 0) {
-		srv.announcer = discovery.announce({name = srv.opts.name, id = srv.opts.id, port = srv.port, address = one}, opts.mdns)
+		srv.announcer = discovery.announce({name = srv.opts.name, id = srv.id, port = srv.port, address = one}, opts.mdns)
 	}
 	return srv, nil
 }
@@ -287,6 +352,17 @@ destroy :: proc(srv: ^Server) {
 	}
 	thread.join(srv.worker)
 	thread.destroy(srv.worker)
+	if l := srv.opts.login; l != nil {
+		login_stop(l)
+		{
+			sync.guard(&l.mutex)
+			sync.cond_broadcast(&l.asked)
+		}
+		thread.join(srv.login_thread)
+		thread.destroy(srv.login_thread)
+		login_text_free(l.redirect)
+		l.redirect = ""
+	}
 	if srv.opts.session != nil {
 		tidal.session_abort(srv.opts.session, false)
 	}
@@ -315,7 +391,9 @@ destroy :: proc(srv: ^Server) {
 	playback.release(&srv.engine)
 	arena_free(srv.arena)
 	delete(srv.opts.name)
-	delete(srv.opts.id)
+	delete(srv.id)
+	delete(srv.paired.path)
+	channel.key_wipe(&srv.opts.key)
 	free(srv)
 }
 
@@ -333,20 +411,21 @@ accept_end :: proc(srv: ^Server) {
 			ep = srv.opts.listen
 			ep.port = srv.port
 		}
-		switch a in ep.address {
-		case net.IP4_Address:
-			if a == net.IP4_Any {
-				ep.address = net.IP4_Loopback
-			}
-		case net.IP6_Address:
-			if a == net.IP6_Any {
-				ep.address = net.IP6_Loopback
-			}
-		}
-		if c, dial_err := net.dial_tcp(ep); dial_err == nil {
+		if c, dial_err := net.dial_tcp(reach(ep)); dial_err == nil {
 			net.close(c)
 		}
 	}
+}
+
+// reach is where this machine can connect to a server that listens on ep.
+reach :: proc(ep: net.Endpoint) -> net.Endpoint {
+	if ep.address == net.IP4_Any {
+		return {net.IP4_Loopback, ep.port}
+	}
+	if ep.address == net.IP6_Any {
+		return {net.IP6_Loopback, ep.port}
+	}
+	return ep
 }
 
 // run serves until stop.
@@ -387,7 +466,12 @@ clients_check :: proc(srv: ^Server) -> Maybe(time.Duration) {
 			continue
 		}
 		left: time.Duration
-		if c.greeted {
+		access := sync.atomic_load(&c.access)
+		if access == .Owner {
+			// It has our key, and may wait at a prompt for as long as it likes.
+			continue
+		}
+		if c.greeted || c.pair_turn != 0 {
 			left = silence - time.tick_diff(time.Tick{sync.atomic_load(&c.heard)}, now)
 			if left <= 0 {
 				log.info("server: a client went silent, closing it")
@@ -398,17 +482,24 @@ clients_check :: proc(srv: ^Server) -> Maybe(time.Duration) {
 			if ping {
 				send(c, PING_LINE)
 			}
+			if c.pair_turn != 0 && srv.pairing.client != c {
+				waited := PAIR_WAIT - time.tick_diff(c.pair_since, now)
+				if waited <= 0 {
+					dismiss(c, PAIR_LATE)
+					continue
+				}
+				left = min(left, waited)
+			}
 		} else {
 			left = srv.opts.hello_wait - time.tick_diff(c.joined, now)
 			if left <= 0 {
-				c.leaving = true
-				send(c, error_line(HELLO_LATE, allocator = context.temp_allocator))
-				finish(c)
+				dismiss(c, HELLO_LATE)
 				continue
 			}
 		}
 		wait = min(wait, left)
 	}
+	wait = min(wait, pairing_check(srv, now))
 	// Something due right now still leaves the loop a moment to sleep.
 	return max(wait, time.Millisecond)
 }
@@ -422,8 +513,19 @@ step :: proc(srv: ^Server) {
 		playback.observe(&srv.engine, audio.status(srv.engine.player))
 	}
 	for &cmd in inbox {
-		problem := apply(srv, &cmd)
-		answer(srv, &cmd, problem)
+		// What came behind the line it's being hung up on for doesn't count.
+		if cmd.client == nil || !cmd.client.leaving || cmd.kind == .Gone {
+			problem, over := refusal(&cmd)
+			if problem == "" {
+				problem = apply(srv, &cmd)
+				over = problem != "" && cmd.client != nil && !cmd.client.greeted && cmd.kind == .Pair
+			}
+			answer(srv, &cmd, problem)
+			if over {
+				cmd.client.leaving = true
+				finish(cmd.client)
+			}
+		}
 		arena_free(cmd.arena)
 	}
 	for {
@@ -438,14 +540,26 @@ step :: proc(srv: ^Server) {
 		}
 		arena_free(res.arena)
 	}
+	pairing_run(srv)
 	playback.observe(&srv.engine, audio.status(srv.engine.player))
 	wanted_set(srv)
 	advancing_update(srv)
 	key := status_key(srv)
 	changed := key != srv.sent_key
 	srv.sent_key = key
+	if logins := logins_now(srv); logins != srv.logins_sent {
+		srv.logins_sent = logins
+		for c in srv.clients {
+			if access := sync.atomic_load(&c.access); (access == .Paired && c.greeted) || access == .Owner {
+				send(c, login_line(srv, context.temp_allocator))
+			}
+		}
+	}
 	line: string
 	for c in srv.clients {
+		if c.leaving {
+			continue
+		}
 		if (changed && c.greeted) || c.owed {
 			c.owed = false
 			if line == "" {
@@ -505,12 +619,18 @@ answer :: proc(srv: ^Server, cmd: ^Command, problem: string) {
 		send(cmd.client, queue_line(srv, cmd, a))
 	case cmd.kind == .Ping:
 		send(cmd.client, pong_line(cmd.id, a))
+	case cmd.kind == .Clients:
+		send(cmd.client, clients_line(srv, cmd.id))
+	case cmd.kind == .Login_Begin: // login_begin sent the address
 	case has_id:
 		send(cmd.client, ok_line(id, srv.generation, a))
-		cmd.client.owed = true
+		cmd.client.owed = cmd.client.greeted
 	}
-	if cmd.kind == .Hello {
+	if cmd.kind == .Hello && problem == "" {
 		cmd.client.owed = true
+		if sync.atomic_load(&cmd.client.access) != .Local {
+			send(cmd.client, login_line(srv, a))
+		}
 	}
 }
 
@@ -532,6 +652,61 @@ push :: proc(srv: ^Server, cmd: Command) {
 		append(&srv.inbox, cmd)
 	}
 	wake()
+}
+
+// refusal says why cmd's client may not send it now, or "". With over, the
+// client is hung up on for it.
+@(private)
+refusal :: proc(cmd: ^Command) -> (problem: string, over: bool) {
+	c := cmd.client
+	#partial switch cmd.kind {
+	case .Joined, .Met, .Gone:
+		return "", false
+	}
+	access := sync.atomic_load(&c.access)
+	if access == .Owner {
+		return "", false
+	}
+	#partial switch cmd.kind {
+	case .Pair_Open, .Pair_Answer, .Clients, .Forget:
+		if access == .Paired && c.greeted {
+			return OWNER_ONLY, false
+		}
+	case .Pair, .Pair_Nonce, .Pair_Confirm:
+		return PLAIN_LIMITED if access == .Local else "", false
+	case .Login_Begin, .Login_Finish, .Logout:
+		if access == .Local {
+			return PLAIN_LIMITED, false
+		}
+	case .Pong:
+		return "", false
+	}
+	if access != .Local && access != .Paired {
+		return NOT_PAIRED, true
+	}
+	if !c.greeted && cmd.kind != .Hello {
+		return HELLO_NEEDED, true
+	}
+	if access == .Local {
+		#partial switch cmd.kind {
+		case .Pair_Open, .Pair_Answer, .Clients, .Forget:
+			return OWNER_ONLY, false
+		}
+	}
+	return "", false
+}
+
+@(private)
+client_access :: proc(c: ^Client, access: Access) {
+	sync.atomic_store(&c.access, access)
+}
+
+// dismiss tells c why it's hung up on, and does it.
+@(private)
+dismiss :: proc(c: ^Client, why: string) {
+	send(c, error_line(why, allocator = context.temp_allocator))
+	c.leaving = true
+	finish(c)
 }
 
 // apply runs cmd. problem says why it couldn't, in fixed text, with nothing
@@ -559,9 +734,21 @@ apply :: proc(srv: ^Server, cmd: ^Command) -> (problem: string) {
 		}
 		append(&srv.clients, c)
 		log.infof("server: a client connected from %s", net.endpoint_to_string(cmd.peer, context.temp_allocator))
+	case .Met:
+		c := cmd.client
+		switch {
+		case channel.key_equal(c.channel.peer, srv.public):
+			client_access(c, .Owner)
+		case paired_find(&srv.paired, c.channel.peer) >= 0:
+			client_access(c, .Paired)
+		case:
+			client_access(c, .Unpaired)
+		}
+		send(c, hello_line(srv, c, context.temp_allocator))
 	case .Hello:
 		cmd.client.greeted = true
 	case .Gone:
+		pairing_gone(srv, cmd.client)
 		if i, found := slice.linear_search(srv.clients[:], cmd.client); found {
 			unordered_remove(&srv.clients, i)
 		}
@@ -615,7 +802,33 @@ apply :: proc(srv: ^Server, cmd: ^Command) -> (problem: string) {
 		problem = queue_insert(srv, cmd)
 	case .Remove:
 		problem = queue_remove(srv, cmd)
-	case .Queue, .Ping, .Pong:
+	case .Pair:
+		if sync.atomic_load(&cmd.client.access) == .Owner {
+			return "The server can't pair with itself."
+		}
+		problem = pair_ask(srv, cmd)
+	case .Pair_Nonce:
+		problem = pair_nonce(srv, cmd)
+	case .Pair_Confirm:
+		problem = pair_agree(srv, cmd)
+	case .Pair_Open:
+		if srv.pairing.owner != nil {
+			return PAIR_BUSY
+		}
+		srv.pairing.owner = cmd.client
+		srv.pairing.opened = time.tick_now()
+		log.info("server: pairing window open")
+	case .Pair_Answer:
+		problem = pair_answer(srv, cmd)
+	case .Forget:
+		problem = client_forget(srv, cmd.text)
+	case .Login_Begin:
+		problem = login_begin(srv, cmd)
+	case .Login_Finish:
+		problem = login_finish(srv, cmd)
+	case .Logout:
+		problem = login_out(srv)
+	case .Queue, .Ping, .Pong, .Clients:
 	}
 	return
 }
@@ -877,6 +1090,11 @@ resolve :: proc(srv: ^Server, job: ^Resolve_Job) -> (res: Resolve_Result, again:
 		res.detail = playback.small("Not logged in")
 		return res, 0, ""
 	}
+	// Without a login every track would fail. They wait for one instead.
+	logins := logins_now(srv)
+	if state := login_state(srv); state != .In {
+		return {}, RETRY_LAST, WAITING_CHECKING if state == .Checking else WAITING_SIGNED_OUT
+	}
 	res.arena = arena_new()
 	info, refused, err := tidal.resolve_stream_flac(s, job.track, vmem.arena_allocator(res.arena))
 	if refused != nil {
@@ -886,6 +1104,17 @@ resolve :: proc(srv: ^Server, job: ^Resolve_Job) -> (res: Resolve_Result, again:
 	if !failed {
 		res.info = info
 		return res, 0, ""
+	}
+	if srv.opts.login != nil {
+		if e.kind == .Authentication {
+			login_lost(srv)
+		}
+		sync.guard(&srv.mutex)
+		if srv.logins != logins {
+			// The login went or came while TIDAL was asked.
+			arena_free(res.arena)
+			return {}, time.Millisecond, WAITING_CHECKING
+		}
 	}
 	if temporary(&e) {
 		arena_free(res.arena)
@@ -904,21 +1133,27 @@ resolve :: proc(srv: ^Server, job: ^Resolve_Job) -> (res: Resolve_Result, again:
 }
 
 @(private)
+logins_now :: proc(srv: ^Server) -> u64 {
+	sync.guard(&srv.mutex)
+	return srv.logins
+}
+
+@(private)
 is_wanted :: proc(srv: ^Server, serial: u64) -> bool {
 	sync.guard(&srv.mutex)
 	return srv.wanted[0] == serial || srv.wanted[1] == serial
 }
 
-// resolve_pause waits for d, or until the engine wants other tracks or
-// destroy. It says whether it waited for all of d.
+// resolve_pause waits for d, or until the engine wants other tracks, the
+// login changes, or destroy. It says whether it waited for all of d.
 @(private)
 resolve_pause :: proc(srv: ^Server, serial: u64, d: time.Duration) -> bool {
 	deadline := time.tick_add(time.tick_now(), d)
 	sync.guard(&srv.mutex)
-	before := srv.wanted
+	before, logins := srv.wanted, srv.logins
 	for !sync.atomic_load(&srv.stopping) {
 		// serial may have gone while its request was under way.
-		if srv.wanted != before || (before[0] != serial && before[1] != serial) {
+		if srv.wanted != before || srv.logins != logins || (before[0] != serial && before[1] != serial) {
 			return false
 		}
 		left := time.tick_diff(time.tick_now(), deadline)
@@ -955,12 +1190,14 @@ accept_main :: proc(srv: ^Server) {
 MAX_LINE :: 16 << 20
 MAX_HELLO :: 4 << 10
 
-// read_main is a client's reader: each line it sends is a command, the
-// first one a hello.
+// read_main is a client's reader: it makes the handshake, and then each line
+// the client sends is a command.
 @(private)
 read_main :: proc(c: ^Client) {
 	context.logger = c.srv.logger
-	read_lines(c)
+	if start, ok := client_meet(c); ok {
+		read_lines(c, start)
+	}
 	// Its writer may still have an error to send. Wait for that here, so
 	// that a client that doesn't take it holds up nobody else.
 	finish(c)
@@ -968,17 +1205,77 @@ read_main :: proc(c: ^Client) {
 	push(c.srv, {kind = .Gone, client = c})
 }
 
-// read_lines returns when the connection ends or has to be closed.
+// client_meet finds out how the client speaks. start is what it sent of its
+// first line. Whatever takes too long here, the main loop ends.
 @(private)
-read_lines :: proc(c: ^Client) {
+client_meet :: proc(c: ^Client) -> (start: string, ok: bool) {
+	said, err := channel.greeting(c.socket)
+	#partial switch err {
+	case .None:
+		sync.atomic_store(&c.wire, .Handshake)
+		if channel.accept(&c.channel, c.socket, &c.srv.opts.key) != .None {
+			log.info("server: a client's handshake failed")
+			return "", false
+		}
+		sync.atomic_store(&c.wire, .Noise)
+		push(c.srv, {kind = .Met, client = c})
+		return "", true
+	case .Plain:
+		sync.atomic_store(&c.wire, .Plain)
+		if !is_loopback(c.peer.address) {
+			// The hello is for a TIDALfast that only speaks protocol 1. It
+			// then says the server has another version.
+			client_access(c, .Unpaired)
+			send(c, hello_line(c.srv, c, context.temp_allocator))
+			send(c, error_line(PLAIN_REFUSED, allocator = context.temp_allocator))
+			return "", false
+		}
+		client_access(c, .Local)
+		send(c, hello_line(c.srv, c, context.temp_allocator))
+		return said, true
+	case .Other_Version:
+		// Its own prelude tells the client which version this is.
+		prelude := channel.PRELUDE
+		net.send_tcp(c.socket, transmute([]u8)prelude)
+	}
+	return "", false
+}
+
+// is_loopback says whether an address is this machine's own.
+is_loopback :: proc(address: net.Address) -> bool {
+	switch a in address {
+	case net.IP4_Address:
+		return a[0] == 127
+	case net.IP6_Address:
+		// ::ffff:127.0.0.0/8 is IPv4 on a socket that takes both.
+		mapped := net.IP6_Address{5 = 0xffff, 6 = a[6], 7 = a[7]}
+		return a == net.IP6_Loopback || (a == mapped && a[6] >> 8 == 127)
+	}
+	return false
+}
+
+// read_lines returns when the connection ends or has to be closed. start is
+// what was read already.
+@(private)
+read_lines :: proc(c: ^Client, start: string) {
+	plain := sync.atomic_load(&c.wire) == .Plain
 	buf := make([dynamic]u8)
 	defer delete(buf)
+	append(&buf, start)
 	chunk: [16 << 10]u8
 	scanned := 0 // no line ends in buf before this
 	greeted := false
 	for {
-		n, err := net.recv_tcp(c.socket, chunk[:])
-		if err != nil || n == 0 {
+		n: int
+		if plain {
+			err: net.TCP_Recv_Error
+			if n, err = net.recv_tcp(c.socket, chunk[:]); err != nil {
+				return
+			}
+		} else {
+			n = channel.read(&c.channel, chunk[:])
+		}
+		if n == 0 {
 			return
 		}
 		sync.atomic_store(&c.heard, time.tick_now()._nsec)
@@ -987,7 +1284,9 @@ read_lines :: proc(c: ^Client) {
 		for {
 			nl := bytes.index_byte(buf[scanned:], '\n')
 			end := scanned + nl if nl >= 0 else len(buf)
-			if end - start > (MAX_LINE if greeted else MAX_HELLO) {
+			// One that isn't paired yet can't make the server hold much.
+			trusted := greeted && sync.atomic_load(&c.access) != .Unpaired
+			if end - start > (MAX_LINE if trusted else MAX_HELLO) {
 				log.warn("server: a client sent a line too long, closing it")
 				send(c, error_line("That line is too long.", allocator = context.temp_allocator))
 				return
@@ -998,11 +1297,11 @@ read_lines :: proc(c: ^Client) {
 			line := string(buf[start:end])
 			start = end + 1
 			scanned = start
-			if greeted && strings.trim_space(line) == "" {
+			if (greeted || !plain) && strings.trim_space(line) == "" {
 				continue
 			}
-			cmd, problem := parse_command(line)
-			if problem == "" && !greeted && cmd.kind != .Hello {
+			cmd, problem := parse_command(line, PROTOCOL_PLAIN if plain else PROTOCOL)
+			if problem == "" && plain && !greeted && cmd.kind != .Hello {
 				arena_free(cmd.arena)
 				problem = HELLO_FIRST
 			}
@@ -1015,7 +1314,7 @@ read_lines :: proc(c: ^Client) {
 					return
 				}
 			} else {
-				greeted = true
+				greeted ||= cmd.kind == .Hello
 				cmd.client = c
 				push(c.srv, cmd)
 			}
@@ -1049,7 +1348,17 @@ write_main :: proc(c: ^Client) {
 			clear(&c.lines)
 			clear(&c.status)
 		}
-		if _, err := net.send_tcp(c.socket, out[:]); err != nil {
+		sent: bool
+		switch sync.atomic_load(&c.wire) {
+		case .Unknown, .Plain:
+			// Unknown is a client told that it took too long to say anything.
+			_, err := net.send_tcp(c.socket, out[:])
+			sent = err == nil
+		case .Handshake: // the reader is writing, and the client reads no lines yet
+		case .Noise:
+			sent = channel.write(&c.channel, out[:])
+		}
+		if !sent {
 			net.shutdown(c.socket, .Both)
 			return
 		}
@@ -1099,7 +1408,6 @@ client_new :: proc(srv: ^Server, socket: net.TCP_Socket, peer: net.Endpoint) -> 
 	c.heard = c.joined._nsec
 	c.lines = make([dynamic]u8)
 	c.status = make([dynamic]u8)
-	send(c, hello_line(srv, context.temp_allocator))
 	c.writer = thread.create_and_start_with_poly_data(c, write_main)
 	if c.writer != nil {
 		c.reader = thread.create_and_start_with_poly_data(c, read_main)
@@ -1124,6 +1432,7 @@ client_free :: proc(c: ^Client) {
 		thread.destroy(c.writer)
 	}
 	net.close(c.socket)
+	channel.destroy(&c.channel)
 	delete(c.lines)
 	delete(c.status)
 	free(c, runtime.heap_allocator())

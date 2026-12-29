@@ -116,7 +116,12 @@ draw_settings :: proc(s: ^State, main_w, view_h: f32) {
 				settings_separator()
 			}
 			name := device_name(&dev)
-			settings_row(name, small_str(&dev.address))
+			settings_row(name, device_about(&dev))
+			paired := device_paired(&dev)
+			if settings_button(cat("Manage" if paired else "Pair", "###manage", num(i)), cat("Manage " if paired else "Pair with ", name)) {
+				pair_open(s, dev, play = false)
+			}
+			ui.spacer(ui.px(8))
 			if settings_button(cat("Forget###forget", num(i)), cat("Forget ", name)) {
 				forget = i
 			}
@@ -136,6 +141,27 @@ draw_settings :: proc(s: ^State, main_w, view_h: f32) {
 		}
 	}
 	ui.spacer(ui.px(48))
+}
+
+// device_about is a device's address and which TIDAL login it plays with, as
+// far as it last said.
+@(private = "file")
+device_about :: proc(dev: ^Device) -> string {
+	address := small_str(&dev.address)
+	if !device_paired(dev) {
+		return cat(address, " · Not paired")
+	}
+	switch dev.login {
+	case .In:
+		who := small_str(&dev.account)
+		return cat(address, " · Logged in to TIDAL as ", who) if who != "" else cat(address, " · Logged in to TIDAL")
+	case .None:
+		return cat(address, " · Not logged in to TIDAL")
+	case .Fake:
+		return cat(address, " · Plays test tones")
+	case .Unknown:
+	}
+	return address
 }
 
 // settings_card is a section's title and under it the card its rows go in,

@@ -130,6 +130,7 @@ playback_shutdown :: proc(s: ^State) {
 		queue_write_now(&s.data, queue_file(pb, context.temp_allocator))
 	}
 	remote_close(s)
+	pair_end(s)
 	devices_stop(s)
 	audio.destroy(pb.player)
 	pb.player = nil

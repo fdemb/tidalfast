@@ -16,6 +16,7 @@ src/tidal/        the TIDAL API library (package `tidal`)
 src/audio/        decoding, playback, CoreAudio and PipeWire device control
 src/playback/     the play queue's engine on top of src/audio, shared by the app and a headless server
 src/server/       tidalfast-server, the headless player other devices control (docs/server.md); cmd/ has its main
+src/channel/      the encrypted channel and pairing code between the app and tidalfast-server (docs/server.md)
 src/remote/       the client of tidalfast-server's protocol, for the app (docs/devices.md)
 src/discovery/    finds and announces servers over mDNS, per OS (docs/devices.md)
 src/jobs/         bounded priority queues between the UI thread and the workers, plain data
@@ -56,6 +57,7 @@ Read-only checkouts in `~/.t3/scratch/2026-10-14-please-analyze-how-spotifast-is
 - **Memory.** Arenas. A per-frame arena holds the box tree and temporary strings and resets every frame. Persistent arenas hold caches and app data.
 - **Renderer.** One instanced pipeline. Each instance is a rect with corner radii, border width, edge softness (shadows), two colours for gradients, a clip rect, and a texture and UV rect. Glyphs, cover art, rounded boxes and shadows all go through it. Fleury's `R_Rect2DInst` in raddebugger's `src/render/` is the reference.
 - **Threads.** The main thread runs UI and rendering. Workers handle network and image decoding; the system's audio thread, or the player's render thread on Windows, calls the audio callback. Workers send results over queues and wake the main thread with `CFRunLoopWakeUp` on macOS, an eventfd on Linux and an event on Windows.
+- **Other devices.** The app and `tidalfast-server` talk over a Noise XX channel from Odin's `core:crypto/noise`, and each pins the other's key when the user pairs them with a 6-digit code. The server has its own TIDAL login and never the app's tokens, since TIDAL may replace a refresh token whenever either side uses it. [What pairing protects](server.md#what-pairing-protects) is the threat model.
 - **Redraw policy.** Redraw only on input, on worker results, or while an animation runs. Otherwise sleep.
 
 ## Not done yet

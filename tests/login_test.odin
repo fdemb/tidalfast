@@ -508,6 +508,7 @@ keychain_auth :: proc(d: ^app.Data) -> (a: tidal.Auth, ok: bool) {
 test_state_free :: proc(s: ^app.State) {
 	if k, ok := s.data.keychain.(^app.Memory_Keychain); ok {
 		app.keychain_delete(&s.data.keychain)
+		app.keychain_delete(&s.data.keychain, app.KEYCHAIN_DEVICE_ACCOUNT)
 		free(k, runtime.heap_allocator())
 		s.data.keychain = nil
 	}
