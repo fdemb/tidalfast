@@ -3,6 +3,7 @@ package sys
 
 import "base:runtime"
 import "core:c/libc"
+import "core:net"
 import "core:os"
 import "core:sys/windows"
 
@@ -171,4 +172,13 @@ quit :: proc "contextless" () {
 // host_name is this machine's name, or "".
 host_name :: proc(allocator := context.allocator) -> string {
 	return os.get_env("COMPUTERNAME", allocator)
+}
+
+// hang_up shuts a connection down both ways, and ends a receive or a send
+// another thread is waiting in. The socket stays open for net.close. On
+// Windows a shutdown fails only the calls made after it. A receive already
+// waiting would wait on until the other end closes too, or for 2 minutes.
+hang_up :: proc(socket: net.TCP_Socket) {
+	net.shutdown(socket, .Both)
+	windows.CancelIoEx(windows.HANDLE(uintptr(socket)), nil)
 }

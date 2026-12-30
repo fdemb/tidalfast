@@ -12,6 +12,7 @@ import "core:time"
 import "../channel"
 import "../playback"
 import "../server"
+import "../sys"
 
 // MAX_LINE bounds a line from the server. A page of the queue ends soon
 // after 128 KB, so only something else sends one this long.
@@ -172,7 +173,7 @@ write_main :: proc(c: ^Client) {
 						sync.cond_wait_with_timeout(&c.work, &c.mutex, left)
 						continue
 					}
-					net.shutdown(c.socket, .Both)
+					sys.hang_up(c.socket)
 					c.greeted, c.writable = false, false
 				}
 				sync.cond_wait(&c.work, &c.mutex)
@@ -195,7 +196,7 @@ write_main :: proc(c: ^Client) {
 		// A long queue on a slow network takes a while to go out.
 		c.waiting = time.tick_now()
 		if !ok && c.connected {
-			net.shutdown(c.socket, .Both)
+			sys.hang_up(c.socket)
 		}
 		if cap(b.buf) > 64 << 10 {
 			strings.builder_destroy(&b)
@@ -265,14 +266,14 @@ connection :: proc(c: ^Client) -> (reason: string, why: Why, worked: bool) {
 		sync.guard(&c.mutex)
 		c.socket, c.connected = socket, true
 		if c.closing {
-			net.shutdown(socket, .Both)
+			sys.hang_up(socket)
 		}
 	}
 	defer {
 		sync.guard(&c.mutex)
 		// The shutdown ends a send under way, and the close waits for it, so
 		// the writer never writes to whatever gets the socket's number next.
-		net.shutdown(socket, .Both)
+		sys.hang_up(socket)
 		for c.sending {
 			sync.cond_wait(&c.sent, &c.mutex)
 		}

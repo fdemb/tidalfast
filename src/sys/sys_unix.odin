@@ -2,6 +2,7 @@
 package sys
 
 import "core:c"
+import "core:net"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
@@ -107,4 +108,10 @@ host_name :: proc(allocator := context.allocator) -> string {
 		return ""
 	}
 	return strings.clone_from_cstring(cstring(&buf[0]), allocator)
+}
+
+// hang_up shuts a connection down both ways, which ends a receive or a send
+// another thread is waiting in. The socket stays open for net.close.
+hang_up :: proc(socket: net.TCP_Socket) {
+	net.shutdown(socket, .Both)
 }

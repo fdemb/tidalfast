@@ -23,6 +23,7 @@ import "../audio"
 import "../channel"
 import "../playback"
 import "../server"
+import "../sys"
 
 Item :: server.Item
 Artist :: server.Artist
@@ -269,7 +270,7 @@ close :: proc(c: ^Client, wait := false) {
 		sync.guard(&c.mutex)
 		c.closing = true
 		if c.connected && !c.greeted {
-			net.shutdown(c.socket, .Both)
+			sys.hang_up(c.socket)
 		}
 		sync.cond_broadcast(&c.work)
 		sync.cond_broadcast(&c.retry)

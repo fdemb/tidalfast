@@ -33,6 +33,7 @@ import "../channel"
 import "../discovery"
 import "../jobs"
 import "../playback"
+import "../sys"
 import "../tidal"
 
 Options :: struct {
@@ -374,7 +375,7 @@ destroy :: proc(srv: ^Server) {
 		arena_free(res.arena)
 	}
 	for c in srv.clients {
-		net.shutdown(c.socket, .Both)
+		sys.hang_up(c.socket)
 	}
 	for c in srv.clients {
 		client_free(c)
@@ -476,7 +477,7 @@ clients_check :: proc(srv: ^Server) -> Maybe(time.Duration) {
 			if left <= 0 {
 				log.info("server: a client went silent, closing it")
 				c.leaving = true
-				net.shutdown(c.socket, .Both)
+				sys.hang_up(c.socket)
 				continue
 			}
 			if ping {
@@ -1338,7 +1339,7 @@ write_main :: proc(c: ^Client) {
 			sync.guard(&c.mutex)
 			for len(c.lines) == 0 && len(c.status) == 0 {
 				if c.finishing {
-					net.shutdown(c.socket, .Both)
+					sys.hang_up(c.socket)
 					return
 				}
 				sync.cond_wait(&c.unsent, &c.mutex)
@@ -1359,7 +1360,7 @@ write_main :: proc(c: ^Client) {
 			sent = channel.write(&c.channel, out[:])
 		}
 		if !sent {
-			net.shutdown(c.socket, .Both)
+			sys.hang_up(c.socket)
 			return
 		}
 	}
@@ -1379,7 +1380,7 @@ finish :: proc(c: ^Client) {
 send :: proc(c: ^Client, line: string) {
 	sync.guard(&c.mutex)
 	if len(c.lines) > MAX_UNSENT {
-		net.shutdown(c.socket, .Both)
+		sys.hang_up(c.socket)
 		return
 	}
 	append(&c.lines, line)
