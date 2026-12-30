@@ -59,7 +59,7 @@ jobs:
           $p previous; sleep 1
           wait $app
           EOF
-          dbus-run-session -- sh "$out/drive.sh" "$out"
+          dbus-run-session -- sh "$out/drive.sh" "$out" || { cat "$out/app.log"; exit 1; }
           kill %1 || true
           cat "$out/app.log"
           for want in "remote command 1 " "remote command 2 " "remote command 6 (12.000)" "remote command 4 " "remote command 5 "; do
